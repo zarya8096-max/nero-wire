@@ -16,6 +16,10 @@ pub struct PersistedSession {
     pub started_at: DateTime<Utc>,
     pub snapshot: SimulationSnapshot,
     pub captured_packets: Vec<ParsedPacket>,
+    #[serde(default)]
+    pub total_captured: u64,
+    #[serde(default)]
+    pub dropped_backpressure: u64,
     pub capture_active: bool,
     pub capture_nodes: Vec<String>,
 }
@@ -41,18 +45,15 @@ impl PersistedSession {
             serde_json::from_str(&raw).map_err(|e| WireError::ParseError(e.to_string()))?;
         let mut engine = SimulationEngine::new(sess.snapshot.topology.clone());
         engine.restore_snapshot(&sess.snapshot);
+        engine.capture.restore_state(
+            sess.captured_packets.clone(),
+            sess.total_captured,
+            sess.dropped_backpressure,
+        );
         if sess.capture_active {
             engine.capture.start(sess.capture_nodes.clone());
         } else {
             engine.capture.stop();
-        }
-        for p in &sess.captured_packets {
-            let was_active = engine.capture.is_active();
-            engine.capture.start(vec![]);
-            engine.capture.push(p.clone());
-            if !was_active {
-                engine.capture.stop();
-            }
         }
         Ok((sess, engine))
     }
@@ -77,6 +78,8 @@ impl PersistedSession {
             started_at,
             snapshot: engine.snapshot(),
             captured_packets: engine.capture.all_packets(),
+            total_captured: engine.capture.total_captured(),
+            dropped_backpressure: engine.capture.dropped_backpressure(),
             capture_active: engine.capture.is_active(),
             capture_nodes,
         };

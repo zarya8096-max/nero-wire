@@ -145,7 +145,7 @@ impl NetworkDoctor {
             });
         }
 
-        // 3. Disabled nodes, down links, and stopped services
+        // 3. Disabled nodes, disabled interfaces, down links, and stopped services
         for n in &topo.nodes {
             if !n.enabled {
                 findings.push(DiagnosticFinding {
@@ -162,6 +162,30 @@ impl NetworkDoctor {
                         n.id
                     ),
                 });
+            }
+            for iface in &n.interfaces {
+                if !iface.enabled {
+                    findings.push(DiagnosticFinding {
+                        kind: DiagnosticKind::LinkDown,
+                        certainty: Certainty::Definite,
+                        summary: format!(
+                            "Interface '{}:{}' is administratively disabled",
+                            n.id, iface.name
+                        ),
+                        evidence: vec![format!(
+                            "interface '{}:{}'.enabled == false",
+                            n.id, iface.name
+                        )],
+                        analysis_path: vec!["interface_state_inspection".into()],
+                        affected_nodes: vec![n.id.clone()],
+                        affected_links: vec![],
+                        blocking_rule_id: None,
+                        remediation: format!(
+                            "Enable interface '{}:{}' to restore link forwarding.",
+                            n.id, iface.name
+                        ),
+                    });
+                }
             }
             for s in &n.services {
                 if !s.is_running() {

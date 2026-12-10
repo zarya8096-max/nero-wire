@@ -132,6 +132,37 @@ impl TopologyValidator {
                 });
             }
 
+            let mut seen_rule_ids: HashSet<&str> = HashSet::new();
+            for rule in &node.firewall_rules {
+                if !seen_rule_ids.insert(rule.id.as_str()) {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "DUPLICATE_FIREWALL_RULE_ID".into(),
+                        message: format!(
+                            "duplicate firewall rule ID '{}' on node '{}'",
+                            rule.id, node.id
+                        ),
+                        target: Some(format!("{}:{}", node.id, rule.id)),
+                    });
+                }
+                for (port_label, spec) in [("src_port", rule.src_port), ("dst_port", rule.dst_port)]
+                {
+                    if let Some(crate::model::PortSpec::Range { start, end }) = spec {
+                        if start > end {
+                            errors.push(ValidationIssue {
+                                severity: IssueSeverity::Error,
+                                code: "INVALID_PORT_RANGE".into(),
+                                message: format!(
+                                    "firewall rule '{}' on '{}' has inverted {} range {}..={}",
+                                    rule.id, node.id, port_label, start, end
+                                ),
+                                target: Some(format!("{}:{}", node.id, rule.id)),
+                            });
+                        }
+                    }
+                }
+            }
+
             let if_set = node_ifaces.entry(node.id.as_str()).or_default();
             for iface in &node.interfaces {
                 if let Err(e) = validate_safe_identifier(&iface.name, "interface.name") {
@@ -294,6 +325,14 @@ impl TopologyValidator {
                     severity: IssueSeverity::Error,
                     code: "ZERO_BANDWIDTH".into(),
                     message: format!("link '{}' bandwidth must be > 0 bps", link.id),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if link.queue_size == 0 {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "ZERO_QUEUE_SIZE".into(),
+                    message: format!("link '{}' queue_size must be >= 1", link.id),
                     target: Some(link.id.clone()),
                 });
             }

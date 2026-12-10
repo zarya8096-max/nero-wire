@@ -690,6 +690,16 @@ impl SimulationEngine {
     /// enforcing L2 switching, L3 routing, stateful firewalls, NAT, link impairments,
     /// MTU, TTL, and capturing real `ParsedPacket` frames at every hop.
     pub fn send_packet(&mut self, req: PacketRequest) -> WireResult<PacketTraceResult> {
+        // Apply any scheduled discrete events (e.g. Link.schedule) due at or before current virtual clock
+        let due_clock = self.clock.now_us;
+        while let Some(peek) = self.queue.peek() {
+            if peek.time_us <= due_clock {
+                self.step();
+            } else {
+                break;
+            }
+        }
+
         let src_node = self
             .topology
             .node(&req.source_node)
@@ -745,8 +755,29 @@ impl SimulationEngine {
         };
 
         let mut dst_ip = initial_dst_ip;
-        let mut src_ip =
-            pick_matching_ip(&src_node, dst_ip).or_else(|| self.topology.primary_ip(&src_node.id));
+        // RFC 6724 / Linux-like source IP selection: prefer the IP of the actual egress interface
+        // chosen by the routing table on multi-homed routers/hosts, falling back to first matching IP.
+        let egress_iface_ip = RoutingEngine::lookup(
+            &self.topology,
+            &self.switch_state,
+            &src_node.id,
+            dst_ip,
+            trace_id,
+        )
+        .and_then(|dec| src_node.interface(&dec.egress_interface))
+        .and_then(|iface| {
+            if dst_ip.is_ipv4() {
+                iface.address.filter(|c| c.is_ipv4()).map(|c| c.addr())
+            } else {
+                iface
+                    .ipv6_address
+                    .map(|c| c.addr())
+                    .or_else(|| iface.address.filter(|c| c.is_ipv6()).map(|c| c.addr()))
+            }
+        });
+        let mut src_ip = egress_iface_ip
+            .or_else(|| pick_matching_ip(&src_node, dst_ip))
+            .or_else(|| self.topology.primary_ip(&src_node.id));
         let Some(mut cur_src_ip) = src_ip else {
             self.total_dropped += 1;
             return Ok(PacketTraceResult {
@@ -1284,6 +1315,13 @@ impl SimulationEngine {
                         let mut extra = String::new();
                         if duplicated {
                             extra.push_str(" [duplicated]");
+                            let dup_id = self.capture_frame(
+                                from_n,
+                                from_if,
+                                PacketDirection::Forwarded,
+                                &raw_frame,
+                            );
+                            captured_ids.push(dup_id);
                         }
                         if reordered {
                             extra.push_str(" [reordered]");

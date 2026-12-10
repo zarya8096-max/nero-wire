@@ -135,6 +135,31 @@ impl PacketCaptureBuffer {
         self.packets.iter().cloned().collect()
     }
 
+    pub fn total_captured(&self) -> u64 {
+        self.total_captured
+    }
+
+    pub fn dropped_backpressure(&self) -> u64 {
+        self.dropped_backpressure
+    }
+
+    /// Restores buffered packets and exact counters from a persisted session without double-counting.
+    pub fn restore_state(
+        &mut self,
+        packets: Vec<ParsedPacket>,
+        total_captured: u64,
+        dropped_backpressure: u64,
+    ) {
+        self.packets.clear();
+        self.buffered_bytes = 0;
+        for p in packets {
+            self.buffered_bytes += p.raw.len() + 256;
+            self.packets.push_back(p);
+        }
+        self.total_captured = total_captured.max(self.packets.len() as u64);
+        self.dropped_backpressure = dropped_backpressure;
+    }
+
     /// Queries buffered packets with an optional Filter DSL expression and pagination.
     pub fn query(
         &self,

@@ -406,6 +406,7 @@ fn security_invariants_and_isolation_enforced() {
     let mut mcp = McpServer::new(McpConfig {
         allowed_scopes: ro_scopes,
         data_dir: tmp.path().to_path_buf(),
+        templates_dir: None,
         actor_name: "readonly-agent".into(),
     });
     assert!(mcp
@@ -589,6 +590,117 @@ fn real_network_namespace_capability_probe() {
     }
     // If running in a privileged Linux CI container, real netns provisioning would execute here.
     assert!(caps.real_network_namespaces.available);
+}
+
+/// Regression tests for newly fixed simulator, validator, capture, and MCP edge cases.
+#[test]
+fn regression_multihomed_source_ip_and_inverted_port_range_and_vlan_isolation() {
+    // 1. Inverted firewall port range & duplicate rule ID caught by validator
+    let mut bad_topo = Topology::default();
+    bad_topo.project.name = "bad-fw".into();
+    let mut fw = Node::new("fw", NodeType::Firewall);
+    fw.firewall_rules.push(wire_topology::FirewallRule {
+        id: "r1".into(),
+        chain: wire_topology::FirewallChain::Forward,
+        action: wire_topology::FirewallAction::Deny,
+        protocol: wire_topology::FirewallProtocol::Tcp,
+        src_cidr: None,
+        dst_cidr: None,
+        src_port: None,
+        dst_port: Some(wire_topology::PortSpec::Range {
+            start: 9000,
+            end: 80,
+        }),
+        stateful: true,
+        priority: 10,
+        description: "".into(),
+        enabled: true,
+    });
+    fw.firewall_rules.push(fw.firewall_rules[0].clone());
+    bad_topo.nodes.push(fw);
+    let val = TopologyValidator::validate(&bad_topo);
+    assert!(!val.valid);
+    assert!(val.errors.iter().any(|e| e.code == "INVALID_PORT_RANGE"));
+    assert!(val
+        .errors
+        .iter()
+        .any(|e| e.code == "DUPLICATE_FIREWALL_RULE_ID"));
+
+    // 2. Multi-homed router RFC 6724 egress source IP selection:
+    // Router has eth0=10.1.0.1/24 and eth1=10.2.0.1/24; pinging server 10.2.0.10 MUST use source IP 10.2.0.1!
+    let mut mh = Topology::default();
+    mh.project.name = "multihomed".into();
+    let mut rtr = Node::new("rtr", NodeType::Router);
+    rtr.interfaces
+        .push(Interface::new("eth0", Some("10.1.0.1/24".parse().unwrap())));
+    rtr.interfaces
+        .push(Interface::new("eth1", Some("10.2.0.1/24".parse().unwrap())));
+    let mut srv = Node::new("srv", NodeType::Server);
+    srv.interfaces.push(Interface::new(
+        "eth0",
+        Some("10.2.0.10/24".parse().unwrap()),
+    ));
+    mh.nodes.push(rtr);
+    mh.nodes.push(srv);
+    mh.links.push(Link::new(
+        "l1",
+        LinkEndpoint::new("rtr", "eth1"),
+        LinkEndpoint::new("srv", "eth0"),
+    ));
+    let mut sim = SimulationEngine::new(mh);
+    let trace = sim
+        .send_packet(PacketRequest {
+            source_node: "rtr".into(),
+            destination: "10.2.0.10".into(),
+            protocol: "icmp".into(),
+            dst_port: None,
+            src_port: None,
+            payload_bytes: 32,
+            ttl: 64,
+            http_path: None,
+            dns_qname: None,
+        })
+        .unwrap();
+    assert!(trace.delivered);
+    assert_eq!(trace.source_ip, Some("10.2.0.1".parse().unwrap()));
+
+    // 3. VLAN isolation across an L2 access switch (VLAN 10 host cannot directly reach VLAN 20 host without router)
+    let mut vlan_topo = Topology::default();
+    vlan_topo.project.name = "vlan-iso".into();
+    let mut h1 = Node::new("h1", NodeType::Computer);
+    h1.interfaces.push(Interface::new(
+        "eth0",
+        Some("10.5.0.10/24".parse().unwrap()),
+    ));
+    let mut h2 = Node::new("h2", NodeType::Computer);
+    h2.interfaces.push(Interface::new(
+        "eth0",
+        Some("10.5.0.20/24".parse().unwrap()),
+    ));
+    let mut sw = Node::new("sw", NodeType::Switch);
+    let mut sw0 = Interface::new("eth0", None);
+    sw0.switch_port = Some(wire_topology::SwitchPortMode::Access { vlan: 10 });
+    let mut sw1 = Interface::new("eth1", None);
+    sw1.switch_port = Some(wire_topology::SwitchPortMode::Access { vlan: 20 });
+    sw.interfaces.push(sw0);
+    sw.interfaces.push(sw1);
+    vlan_topo.nodes.extend([h1, h2, sw]);
+    vlan_topo.links.push(Link::new(
+        "l1",
+        LinkEndpoint::new("h1", "eth0"),
+        LinkEndpoint::new("sw", "eth0"),
+    ));
+    vlan_topo.links.push(Link::new(
+        "l2",
+        LinkEndpoint::new("h2", "eth0"),
+        LinkEndpoint::new("sw", "eth1"),
+    ));
+    let mut vsim = SimulationEngine::new(vlan_topo);
+    let blocked = vsim.ping("h1", "10.5.0.20", 2, 32).unwrap();
+    assert_eq!(
+        blocked.received, 0,
+        "hosts on different access VLANs must remain isolated"
+    );
 }
 
 #[allow(dead_code)]
