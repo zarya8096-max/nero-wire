@@ -35,7 +35,7 @@ Traditional network testing workflows split across disconnected tools: one tool 
 | **Network Doctor, Benchmark & Chaos (`wire-analysis`)** | Implemented & Tested | Deterministic LLM-free root-cause diagnostics (`Definite` vs `Probable`), Min/Max/Mean/Median/StdDev/P50/P95/P99 benchmarks, YAML Chaos Runner + Emergency Stop, redacted reports |
 | **Snapshots & Plugins (`wire-storage`, `wire-plugins`)** | Implemented & Tested | Configuration vs Simulation Runtime snapshots, diff/restore, append-only audit logs, permission-checked plugin registry |
 | **REST API + WebSocket/SSE (`wire-api`)** | Implemented & Tested | Axum `/api/v1/*`, OpenAPI 3.1, loopback default, optional Bearer auth, rate limiter, live WebSocket/SSE |
-| **MCP Server (`wire-mcp`)** | Implemented & Tested | JSON-RPC 2.0 `stdio` (NDJSON + `Content-Length`) + live shared HTTP `/mcp` with **40 annotated tools**, atomic `batch_operations`, MCP Resources (`nerowire://`), and 5 engineering Prompts |
+| **MCP Server & Live App Bridge (`wire-mcp`)** | Implemented & Live-Tested | Full **MCP `2025-03-26` Streamable HTTP** (`POST`/`GET` SSE/`DELETE /mcp` + `Mcp-Session-Id`) + **stdio-to-app bridge** (`nerowire mcp connect` / auto-attach `nerowire mcp serve`) connecting agents directly to your running local app or remote Linux server with **44 annotated tools**, live UI sync, Resources, 5 Prompts, `mcp doctor`, and `mcp config` |
 | **CLI (`nerowire`)** | Implemented & Tested | Full subcommand suite, persistent multi-session state, `--json`, shell completions |
 | **Web UI & Desktop (`apps/web`, `apps/desktop`)** | Web UI Built & Served / Tauri v2 Shell Ready | Dark/Light workbench, drag/drop canvas, zoom/pan, minimap, packet animation, overlays, terminal, Packet Inspector, Doctor, Chaos, Benchmark |
 | **SDKs (`sdk/python`, `sdk/typescript`)** | Implemented & Live-Tested | Zero-dependency Python (`nerowire`) and TypeScript (`@nerowire/sdk`) clients verified against live `nerowire server` |
@@ -106,22 +106,26 @@ cd apps/web && npm install && npm run build && cd ../..
 
 Then open **http://127.0.0.1:7878** in your browser (or build the native Tauri v2 desktop shell in `apps/desktop`).
 
-### 4. Connect AI Coding Agents via MCP
+### 4. Connect AI Coding Agents to Your Local App or Remote Server via MCP
 
-Nero Wire ships a built-in **Model Context Protocol (MCP)** server with 27 tools (`create_lab`, `create_node`, `connect_nodes`, `set_link_conditions`, `run_node_command`, `query_packets`, `diagnose_connectivity`, `run_chaos_scenario`, `run_benchmark`, `create_snapshot`, `export_report`, and more):
+Connect **Antigravity**, **Claude Code**, **OpenAI Codex**, **Cursor**, or **Claude Desktop** directly to the Nero Wire app running on your workstation OR on your remote Linux server — with **real-time canvas sync** (every lab created, node focused, auto-layout, or packet traced by your AI agent animates live in the UI!):
 
-```json
-{
-  "mcpServers": {
-    "nero-wire": {
-      "command": "/path/to/nerowire",
-      "args": ["mcp", "serve"]
-    }
-  }
-}
+```bash
+# Option A: Direct Streamable HTTP (Claude Code -> local app or remote Linux server)
+claude mcp add --transport http nero-wire http://127.0.0.1:7878/mcp
+# Remote server with Bearer auth:
+claude mcp add --transport http nero-wire https://lab.example.com/mcp \
+  --header "Authorization: Bearer $NEROWIRE_API_TOKEN"
+
+# Option B: Stdio-to-App Bridge (works in Claude Desktop & any stdio MCP client)
+nerowire mcp connect https://lab.example.com --token "$NEROWIRE_API_TOKEN"
+
+# Verify connectivity & generate copy-paste configs for any client:
+nerowire mcp doctor --url http://127.0.0.1:7878
+nerowire mcp config --client antigravity --url https://lab.example.com --token "$NEROWIRE_API_TOKEN"
 ```
 
-See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for exact configuration guides for **Antigravity**, **Claude Code**, and **Codex**.
+You can also click **MCP Connect** inside the top bar of the Nero Wire workbench to copy ready-to-use configs, test `/mcp`, and watch connected AI agents execute tools live. See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for full instructions.
 
 ---
 

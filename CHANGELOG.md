@@ -4,6 +4,16 @@ All notable changes to **Nero Wire** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Direct Agent-to-App MCP Connectivity (Local App & Remote Linux Servers)**:
+  - Full **MCP `2025-03-26` Streamable HTTP** on `/mcp` and `/api/v1/mcp`: `POST /mcp` (`Mcp-Session-Id`, `MCP-Protocol-Version` negotiation, `202 Accepted` on notifications), `GET /mcp` (live SSE notification stream), `DELETE /mcp` (clean session teardown), Bearer / `X-API-Key` auth, and live session + activity registry (`GET /api/v1/mcp/status`).
+  - **Stdio-to-App Bridge (`nerowire mcp connect <URL>`) & Zero-Flag Auto-Attach (`nerowire mcp serve`)**: Pure-Rust `rustls` HTTP/HTTPS bridge connecting stdio-only AI agents (Claude Desktop, Codex, Cursor, Claude Code, Antigravity) directly into a running local Desktop/Web app (auto-discovered via `~/.nerowire/server.json`) or remote Linux server with zero state split.
+  - **Agent Diagnostics & Setup CLI**: Added `nerowire mcp doctor` (6-step live handshake & auth checker) and `nerowire mcp config` (ready-to-paste config generator for Antigravity, Claude Code, Codex, Cursor, and Claude Desktop).
+  - **44 Annotated MCP Tools (4 New Live App-Control Tools)**: Added `get_active_lab`, `focus_lab`, `focus_node`, and `auto_layout_topology`, plus live `packet_traced` animation broadcast over the new **Global WebSocket `/api/v1/ws`**.
+  - **In-App `MCP Connect` Modal (`apps/web`)**: One-click config generator (Local App vs Remote Linux Server, Direct HTTP vs Stdio Bridge), live `/mcp` handshake test button, Bearer token support for remote UI sessions, and real-time Connected AI Agents & Tool Activity stream.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

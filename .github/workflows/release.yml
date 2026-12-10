@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.2.0"
+        default: "0.3.0"
   push:
     tags:
       - "v*.*.*"
@@ -62,7 +62,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} -p wire-cli -p wire-nethelper
       - name: Package Linux tarball and .deb
         env:
-          VER: ${{ inputs.version || '0.2.0' }}
+          VER: ${{ inputs.version || '0.3.0' }}
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then VER="$TAG_VER"; fi
@@ -72,7 +72,7 @@ jobs:
           dpkg-deb --info dist/nerowire_${VER}_${{ matrix.deb_arch }}.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.arch }}
+          name: nerowire-linux-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.deb
@@ -81,7 +81,9 @@ jobs:
   build-desktop-targets:
     name: Build CLI (${{ matrix.target }})
     needs: build-web
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-latest
@@ -119,18 +121,19 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-linux, build-desktop-targets]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: "nerowire-*"
           path: release-artifacts
           merge-multiple: true
       - name: Generate combined SHA256SUMS.txt
         run: |
           cd release-artifacts
           rm -f *.sha256
-          sha256sum * > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
           ls -lh
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

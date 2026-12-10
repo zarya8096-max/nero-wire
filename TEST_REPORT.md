@@ -1,7 +1,7 @@
 # Nero Wire — Verification & Test Report
 
 Date: 2026-12-10
-Engine Version: `0.2.0`
+Engine Version: `0.3.0`
 Host: `Linux 5.4.289-qgki` (`aarch64` Android, 8 cores)
 
 ---
@@ -28,8 +28,9 @@ All automated Rust (12 crates), Web UI, TypeScript SDK, Python SDK, CLI, REST AP
 | **`wire-analysis` unit tests** | `cargo test -p wire-analysis` | PASS (1/1) | Min/Max/Mean/Median/StdDev/P50/P95/P99 statistics; disabled-interface Network Doctor detection |
 | **`wire-storage` unit tests** | `cargo test -p wire-storage` | PASS (1/1) | Snapshot create, diff, and restore |
 | **`wire-plugins` unit tests** | `cargo test -p wire-plugins` | PASS (1/1) | Deny-by-default host FS & external network permission rejection |
-| **`wire-mcp` unit tests** | `cargo test -p wire-mcp` | PASS (1/1) | All 40 annotated tools, atomic `batch_operations` rollback, `resources/list`/`read`, `prompts/list`/`get`, dual NDJSON & `Content-Length` framing |
-| **Integration, 20 Templates, Regressions, Security, Chaos, Scale & 18-Step Acceptance** | `cargo test -p wire-cli --test integration_suite` | PASS (7 executed + 1 capability-gated SKIPPED) | All 20 templates validated & simulated; multi-homed source IP, inverted port range & VLAN isolation regressions; 18-step acceptance via Simulator + CLI + MCP; security isolation; chaos recovery; 1,000-node / 10,000-link topology validated & initialized |
+| **`wire-mcp` unit tests** | `cargo test -p wire-mcp` | PASS (2/2) | All 44 annotated tools, MCP `2025-03-26` negotiation, atomic `batch_operations` rollback, `resources/list`/`read`, `prompts/list`/`get`, URL normalization & client config generation for all 6 MCP clients |
+| **Integration, 20 Templates, Regressions, Live MCP Bridge/Doctor, Security, Chaos, Scale & 18-Step Acceptance** | `cargo test -p wire-cli --test integration_suite` | PASS (8 executed + 1 capability-gated SKIPPED) | All 20 templates validated & simulated; multi-homed source IP, inverted port range & VLAN isolation regressions; authenticated Streamable HTTP `/mcp` + `McpBridge` + `probe_mcp_endpoint` + live WS sync verified; 18-step acceptance via Simulator + CLI + MCP; security isolation; chaos recovery; 1,000-node / 10,000-link topology validated & initialized |
+| **Live `nerowire mcp doctor` + `connect` + Auto-Attach E2E** | `nerowire server` + `mcp doctor` + `mcp connect` + zero-flag `mcp serve` | PASS | Verified `~/.nerowire/server.json` discovery, `2025-03-26` handshake (15ms), `Mcp-Session-Id`, HTTP `202` notification ack, 44 tools, live stdio bridge lab creation visible in REST API, zero-flag auto-attach, and clean `DELETE /mcp` teardown |
 | **Linux NetNS Kernel Test** | `real_network_namespace_capability_probe` | **SKIPPED** (explicit) | Non-root Android sandbox blocks `CLONE_NEWNET` (`EPERM`); reported explicitly as `[SKIPPED]` |
 | **Live Streamable HTTP `/mcp` Integration** | `curl POST /mcp` against `nerowire server` | PASS | Verified 40 tools, 5 prompts, live `launch_template` reflected immediately in REST API `/api/v1/labs/{id}`, and `resources/read` (`nerowire://labs/{id}/topology.yaml`) |
 | **Redesigned Web UI Typecheck & Build** | `cd apps/web && npm run typecheck && npm run build` | PASS | Precision industrial workbench built (`211.95 kB` JS / `65.09 kB` gzip) with zero TypeScript errors |
