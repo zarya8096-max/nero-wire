@@ -281,12 +281,83 @@ export interface SimEventEntry {
   message: string;
 }
 
+export interface McpSessionInfo {
+  session_id: string;
+  client_name: string;
+  client_version: string;
+  protocol_version: string;
+  connected_at: string;
+  last_seen_at: string;
+  tool_calls: number;
+  last_tool?: string | null;
+}
+
+export interface McpActivityEntry {
+  id: string;
+  timestamp: string;
+  session_id: string;
+  client_name: string;
+  method: string;
+  tool_name?: string | null;
+  lab_id?: string | null;
+  ok: boolean;
+  duration_ms: number;
+  summary: string;
+}
+
+export interface McpStatusResponse {
+  endpoint: string;
+  versioned_endpoint: string;
+  bind_addr: string;
+  auth_required: boolean;
+  protocol_versions: string[];
+  tool_count: number;
+  active_sessions: McpSessionInfo[];
+  recent_activity: McpActivityEntry[];
+}
+
 const API = "/api/v1";
 
+export function getSavedApiToken(): string {
+  try {
+    return window.localStorage.getItem("nerowire_api_token") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveApiToken(token: string) {
+  try {
+    if (token.trim()) {
+      window.localStorage.setItem("nerowire_api_token", token.trim());
+    } else {
+      window.localStorage.removeItem("nerowire_api_token");
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const hdrs: Record<string, string> = { ...(extra ?? {}) };
+  const tok = getSavedApiToken();
+  if (tok) hdrs["Authorization"] = `Bearer ${tok}`;
+  return hdrs;
+}
+
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  const tok = getSavedApiToken();
+  const sep = path.includes("?") ? "&" : "?";
+  const suffix = tok ? `${sep}token=${encodeURIComponent(tok)}` : "";
+  return `${proto}://${window.location.host}${path}${suffix}`;
+}
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const hdrs = authHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined);
   const resp = await fetch(`${API}${path}`, {
     method,
-    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    headers: Object.keys(hdrs).length > 0 ? hdrs : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!resp.ok) {
@@ -302,13 +373,90 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 }
 
 async function reqText(path: string): Promise<string> {
-  const resp = await fetch(`${API}${path}`);
+  const hdrs = authHeaders();
+  const resp = await fetch(`${API}${path}`, {
+    headers: Object.keys(hdrs).length > 0 ? hdrs : undefined,
+  });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return resp.text();
 }
 
 export const api = {
   health: () => req<Record<string, unknown>>("GET", "/health"),
+  mcpStatus: () => req<McpStatusResponse>("GET", "/mcp/status"),
+  probeMcp: async (tokenOverride?: string): Promise<{
+    ok: boolean;
+    protocolVersion: string;
+    sessionId: string | null;
+    toolCount: number;
+    rttMs: number;
+    error?: string;
+  }> => {
+    const t0 = performance.now();
+    const hdrs: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": "2025-03-26",
+    };
+    const tok = (tokenOverride ?? getSavedApiToken()).trim();
+    if (tok) hdrs["Authorization"] = `Bearer ${tok}`;
+    try {
+      const initResp = await fetch("/mcp", {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "nerowire-ui-probe", version: "0.2.0" },
+          },
+        }),
+      });
+      if (!initResp.ok) {
+        return {
+          ok: false,
+          protocolVersion: "",
+          sessionId: null,
+          toolCount: 0,
+          rttMs: Math.round(performance.now() - t0),
+          error: `HTTP ${initResp.status}`,
+        };
+      }
+      const sid = initResp.headers.get("mcp-session-id");
+      const initJson = await initResp.json();
+      const pv = initJson?.result?.protocolVersion ?? "unknown";
+      const listHdrs = sid ? { ...hdrs, "Mcp-Session-Id": sid } : hdrs;
+      const listResp = await fetch("/mcp", {
+        method: "POST",
+        headers: listHdrs,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      const listJson = await listResp.json();
+      const toolCount = Array.isArray(listJson?.result?.tools) ? listJson.result.tools.length : 0;
+      if (sid) {
+        await fetch("/mcp", { method: "DELETE", headers: listHdrs }).catch(() => {});
+      }
+      return {
+        ok: true,
+        protocolVersion: pv,
+        sessionId: sid,
+        toolCount,
+        rttMs: Math.round(performance.now() - t0),
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        protocolVersion: "",
+        sessionId: null,
+        toolCount: 0,
+        rttMs: Math.round(performance.now() - t0),
+        error: String(e),
+      };
+    }
+  },
   templates: () => req<{ templates: TemplateSummary[] }>("GET", "/templates"),
   launchTemplate: (name: string) => req<LabInfo>("POST", `/templates/${encodeURIComponent(name)}/launch`, {}),
   listLabs: () => req<{ labs: LabInfo[] }>("GET", "/labs"),

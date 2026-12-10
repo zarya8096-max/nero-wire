@@ -3,6 +3,9 @@ import {
   api,
   CaptureStats,
   LabInfo,
+  McpActivityEntry,
+  McpSessionInfo,
+  McpStatusResponse,
   NodeSpec,
   PacketTraceResult,
   ParsedPacket,
@@ -10,9 +13,11 @@ import {
   SimMetrics,
   TemplateSummary,
   TopologySpec,
+  wsUrl,
 } from "./api";
 import { BottomDock, BottomTab } from "./components/BottomDock";
 import { DeviceGlyph } from "./components/DeviceGlyph";
+import { McpConnectModal } from "./components/McpConnectModal";
 import { RightPanels, RightTab } from "./components/RightPanels";
 import { CanvasTool, OverlayMode, TopologyCanvas } from "./components/TopologyCanvas";
 
@@ -96,6 +101,23 @@ export function App() {
   const [snapshots, setSnapshots] = useState<Array<{ id: string; label: string; virtual_clock_us: number }>>([]);
   const [latencySeries, setLatencySeries] = useState<Array<{ t: number; ms: number }>>([]);
 
+  // Live MCP Agent connectivity state
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusResponse | null>(null);
+  const [mcpSessions, setMcpSessions] = useState<McpSessionInfo[]>([]);
+  const [mcpActivity, setMcpActivity] = useState<McpActivityEntry[]>([]);
+
+  const refreshMcpStatus = useCallback(async () => {
+    try {
+      const st = await api.mcpStatus();
+      setMcpStatus(st);
+      setMcpSessions(st.active_sessions);
+      setMcpActivity(st.recent_activity);
+    } catch {
+      // ignore if server is restarting
+    }
+  }, []);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
@@ -152,14 +174,70 @@ export function App() {
 
   useEffect(() => {
     refreshLists();
+    refreshMcpStatus();
+  }, [refreshLists, refreshMcpStatus]);
+
+  // Global live WebSocket bus: syncs AI agent lab creation, UI focus, traces & MCP sessions
+  useEffect(() => {
+    const ws = new WebSocket(wsUrl("/api/v1/ws"));
+    ws.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        if (ev.event_type === "mcp_status_snapshot" && ev.payload) {
+          setMcpSessions(ev.payload.active_sessions ?? []);
+          setMcpActivity(ev.payload.recent_activity ?? []);
+        } else if (ev.event_type === "mcp_session_connected" && ev.payload) {
+          const s = ev.payload as McpSessionInfo;
+          setMcpSessions((prev) => [s, ...prev.filter((x) => x.session_id !== s.session_id)]);
+          setStatusMessage(`MCP Agent connected: ${s.client_name}`);
+        } else if (ev.event_type === "mcp_session_disconnected" && ev.payload) {
+          const sid = ev.payload.session_id as string;
+          setMcpSessions((prev) => prev.filter((x) => x.session_id !== sid));
+        } else if (ev.event_type === "mcp_activity" && ev.payload) {
+          const a = ev.payload as McpActivityEntry;
+          setMcpActivity((prev) => [a, ...prev.slice(0, 49)]);
+          setMcpSessions((prev) =>
+            prev.map((s) =>
+              s.session_id === a.session_id
+                ? { ...s, tool_calls: s.tool_calls + 1, last_tool: a.tool_name ?? s.last_tool }
+                : s
+            )
+          );
+          if (a.tool_name) {
+            setStatusMessage(`MCP [${a.client_name}]: ${a.summary}`);
+          }
+        } else if (ev.event_type === "lab_created" && ev.payload?.lab_id) {
+          const newId = String(ev.payload.lab_id);
+          refreshLists();
+          setActiveLabId((cur) => cur ?? newId);
+          setStatusMessage(`MCP [${ev.payload.client ?? "agent"}] created lab '${newId}'`);
+        } else if (ev.event_type === "ui_focus_lab" && ev.payload?.lab_id) {
+          setActiveLabId(String(ev.payload.lab_id));
+          setActiveTrace(null);
+        } else if (ev.event_type === "ui_focus_node" && ev.payload?.node_id) {
+          if (ev.payload.lab_id) setActiveLabId(String(ev.payload.lab_id));
+          const nid = String(ev.payload.node_id);
+          setSelectedNodes([nid]);
+          setTermNodeId(nid);
+          const panel = ev.payload.panel as string | undefined;
+          if (panel === "terminal") setBottomTab("terminal");
+          else if (panel === "benchmark") setRightTab("bench");
+          else if (panel === "inspector" || panel === "doctor" || panel === "chaos") {
+            setRightTab(panel);
+          }
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    return () => ws.close();
   }, [refreshLists]);
 
   useEffect(() => {
     if (!activeLabId) return;
     refreshActiveLab(activeLabId);
 
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/labs/${encodeURIComponent(activeLabId)}/ws`);
+    const ws = new WebSocket(wsUrl(`/api/v1/labs/${encodeURIComponent(activeLabId)}/ws`));
     ws.onmessage = (msg) => {
       try {
         const parsed = JSON.parse(msg.data);
@@ -173,6 +251,8 @@ export function App() {
             const avg = observed.reduce((a, b) => a + b, 0) / observed.length;
             setLatencySeries((prev) => [...prev.slice(-39), { t: Date.now(), ms: avg }]);
           }
+        } else if (parsed.event_type === "packet_traced" && parsed.payload) {
+          setActiveTrace(parsed.payload as PacketTraceResult);
         } else if (
           parsed.event_type === "mcp_mutation" ||
           parsed.event_type === "topology_updated" ||
@@ -414,7 +494,7 @@ export function App() {
             <circle cx="48" cy="16" r="5" fill="#F8FAFC" />
           </svg>
           <span className="brand-title">NERO WIRE</span>
-          <span className="brand-ver">v0.2</span>
+          <span className="brand-ver">v0.3</span>
         </div>
 
         <select
@@ -494,6 +574,22 @@ export function App() {
               {validation.valid ? "VALID" : `${validation.errors.length} ERR`}
             </span>
           )}
+          <button
+            className="btn mono"
+            onClick={() => {
+              refreshMcpStatus();
+              setMcpModalOpen(true);
+            }}
+            style={
+              mcpSessions.length > 0
+                ? { borderColor: "var(--ok)", color: "var(--ok)" }
+                : undefined
+            }
+            title="Connect AI coding agents (Antigravity, Claude Code, Codex, Cursor, Claude Desktop) to this running app or remote Linux server via MCP"
+          >
+            <span className={`led ${mcpSessions.length > 0 ? "ok" : "warn"}`} style={{ marginRight: 5 }} />
+            {mcpSessions.length > 0 ? `MCP · ${mcpSessions.length} LIVE` : "MCP Connect"}
+          </button>
           <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}>
             {theme === "dark" ? "Light" : "Dark"}
           </button>
@@ -669,6 +765,14 @@ export function App() {
         onSetPacketFilter={setPacketFilter}
         onRefresh={() => activeLabId && refreshActiveLab(activeLabId)}
         onStatus={setStatusMessage}
+      />
+      <McpConnectModal
+        open={mcpModalOpen}
+        mcpStatus={mcpStatus}
+        liveSessions={mcpSessions}
+        liveActivity={mcpActivity}
+        onClose={() => setMcpModalOpen(false)}
+        onRefreshStatus={refreshMcpStatus}
       />
     </div>
   );
