@@ -14,7 +14,10 @@ use wire_analysis::{
 };
 use wire_api::{ApiConfig, AppState};
 use wire_core::{Bandwidth, PacketLoss, SimDuration, WireError, WireResult, ENGINE_VERSION};
-use wire_mcp::{McpConfig, McpServer};
+use wire_mcp::{
+    discover_local_server, probe_mcp_endpoint, render_client_config, McpBridge, McpConfig,
+    McpServer,
+};
 use wire_packet::{export_csv, export_json, write_pcap, write_pcapng};
 use wire_plugins::{PluginManifest, PluginRegistry};
 use wire_runtime::PlatformCapabilityMatrix;
@@ -287,17 +290,57 @@ enum ReportCmd {
 
 #[derive(Subcommand, Debug)]
 enum McpCmd {
-    /// Serve Model Context Protocol JSON-RPC 2.0 over stdio (or optional authenticated HTTP).
+    /// Serve MCP over stdio (auto-attaches to any running local Nero Wire app unless --standalone,
+    /// bridges to a remote server with --connect, or hosts Streamable HTTP with --http).
     Serve {
-        /// Optional templates directory for `list_templates` and `launch_template` tools.
+        /// Connect stdio directly to a running local app or remote Nero Wire server URL (e.g. http://127.0.0.1:7878 or https://lab.example.com).
+        #[arg(long, env = "NEROWIRE_URL")]
+        connect: Option<String>,
+        /// Force isolated embedded stdio mode even if a local Nero Wire app is already running.
+        #[arg(long, default_value_t = false)]
+        standalone: bool,
+        /// Optional templates directory for standalone or --http mode.
         #[arg(long)]
         templates_dir: Option<PathBuf>,
-        /// Optional HTTP bind address for Streamable HTTP MCP transport (e.g. 127.0.0.1:7879).
+        /// Optional HTTP bind address to start a dedicated Streamable HTTP MCP endpoint (e.g. 127.0.0.1:7879).
         #[arg(long)]
         http: Option<String>,
-        /// Optional Bearer token (required when `--http` binds outside loopback).
+        /// Bearer token for authenticating to a remote server (--connect) or protecting --http.
         #[arg(long, env = "NEROWIRE_API_TOKEN")]
         token: Option<String>,
+    },
+    /// Bridge stdio MCP directly into a running local Nero Wire app or remote Linux server.
+    Connect {
+        /// Server base URL or /mcp URL (e.g. http://127.0.0.1:7878 or https://my-server:7878).
+        #[arg(env = "NEROWIRE_URL", default_value = "http://127.0.0.1:7878")]
+        url: String,
+        /// Optional Bearer authentication token (recommended for remote servers).
+        #[arg(long, env = "NEROWIRE_API_TOKEN")]
+        token: Option<String>,
+    },
+    /// Test live MCP connectivity, auth, handshake, tools, resources, and prompts against a local app or remote server.
+    Doctor {
+        /// Server base URL or /mcp URL to diagnose.
+        #[arg(long, env = "NEROWIRE_URL", default_value = "http://127.0.0.1:7878")]
+        url: String,
+        /// Optional Bearer authentication token.
+        #[arg(long, env = "NEROWIRE_API_TOKEN")]
+        token: Option<String>,
+    },
+    /// Generate ready-to-paste MCP client configuration for Antigravity, Claude Code, Codex, Cursor, or Claude Desktop.
+    Config {
+        /// Target AI client (antigravity, claude-code, codex, cursor, claude-desktop, generic).
+        #[arg(long, default_value = "antigravity")]
+        client: String,
+        /// Running local app or remote Linux server URL.
+        #[arg(long, env = "NEROWIRE_URL", default_value = "http://127.0.0.1:7878")]
+        url: String,
+        /// Optional Bearer token to embed in the generated configuration.
+        #[arg(long, env = "NEROWIRE_API_TOKEN")]
+        token: Option<String>,
+        /// Transport mode: `http` (direct Streamable HTTP /mcp) or `stdio-bridge` (`nerowire mcp connect`).
+        #[arg(long, default_value = "http")]
+        transport: String,
     },
 }
 
@@ -1106,39 +1149,142 @@ routes:
             let state = AppState::new(&cfg);
             wire_api::serve(cfg, state).await
         }
-        Commands::Mcp {
-            action:
-                McpCmd::Serve {
-                    templates_dir,
-                    http,
-                    token,
-                },
-        } => {
-            let tpl = templates_dir.or_else(|| {
-                let p = PathBuf::from("templates");
-                p.exists().then_some(p)
-            });
-            if let Some(bind_addr) = http {
-                let cfg = ApiConfig {
-                    bind_addr,
-                    auth_token: token,
-                    data_dir: cli.state_dir,
-                    web_dir: None,
-                    templates_dir: tpl,
-                    rate_limit_per_min: 1200,
-                };
-                let state = AppState::new(&cfg);
-                wire_api::serve(cfg, state).await
-            } else {
-                let cfg = McpConfig {
-                    data_dir: cli.state_dir,
-                    templates_dir: tpl,
-                    ..Default::default()
-                };
-                let mut srv = McpServer::new(cfg);
-                srv.serve_stdio()
+        Commands::Mcp { action } => match action {
+            McpCmd::Serve {
+                connect,
+                standalone,
+                templates_dir,
+                http,
+                token,
+            } => {
+                let tpl = templates_dir.or_else(|| {
+                    let p = PathBuf::from("templates");
+                    p.exists().then_some(p)
+                });
+                if let Some(bind_addr) = http {
+                    let cfg = ApiConfig {
+                        bind_addr,
+                        auth_token: token,
+                        data_dir: cli.state_dir,
+                        web_dir: None,
+                        templates_dir: tpl,
+                        rate_limit_per_min: 1200,
+                    };
+                    let state = AppState::new(&cfg);
+                    wire_api::serve(cfg, state).await
+                } else if let Some(target_url) = connect {
+                    tokio::task::spawn_blocking(move || {
+                        let mut bridge = McpBridge::new(target_url, token);
+                        bridge.serve_stdio()
+                    })
+                    .await
+                    .map_err(|e| WireError::Runtime(e.to_string()))?
+                } else if !standalone {
+                    let maybe_disc = tokio::task::spawn_blocking(discover_local_server)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(disc) = maybe_disc {
+                        eprintln!(
+                            "[nerowire-mcp] auto-attached to running Nero Wire app at {} (pass --standalone to disable)",
+                            disc.mcp_url
+                        );
+                        tokio::task::spawn_blocking(move || {
+                            let mut bridge = McpBridge::new(disc.mcp_url, token);
+                            bridge.serve_stdio()
+                        })
+                        .await
+                        .map_err(|e| WireError::Runtime(e.to_string()))?
+                    } else {
+                        let cfg = McpConfig {
+                            data_dir: cli.state_dir,
+                            templates_dir: tpl,
+                            ..Default::default()
+                        };
+                        let mut srv = McpServer::new(cfg);
+                        srv.serve_stdio()
+                    }
+                } else {
+                    let cfg = McpConfig {
+                        data_dir: cli.state_dir,
+                        templates_dir: tpl,
+                        ..Default::default()
+                    };
+                    let mut srv = McpServer::new(cfg);
+                    srv.serve_stdio()
+                }
             }
-        }
+            McpCmd::Connect { url, token } => tokio::task::spawn_blocking(move || {
+                let mut bridge = McpBridge::new(url, token);
+                bridge.serve_stdio()
+            })
+            .await
+            .map_err(|e| WireError::Runtime(e.to_string()))?,
+            McpCmd::Doctor { url, token } => {
+                let report =
+                    tokio::task::spawn_blocking(move || probe_mcp_endpoint(&url, token.as_deref()))
+                        .await
+                        .map_err(|e| WireError::Runtime(e.to_string()))?;
+
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "Nero Wire MCP Doctor — {} ({} ms)",
+                        report.mcp_url, report.rtt_ms
+                    );
+                    for c in &report.checks {
+                        let tag = if c.ok { "PASS" } else { "FAIL" };
+                        println!("  [{tag}] {}: {}", c.name, c.detail);
+                    }
+                    if !report.hints.is_empty() {
+                        println!("Hints:");
+                        for h in &report.hints {
+                            println!("  - {h}");
+                        }
+                    }
+                    println!(
+                        "Overall: {} (protocol={}, tools={}, resources={}, prompts={})",
+                        if report.ok {
+                            "READY FOR AI AGENTS"
+                        } else {
+                            "NOT READY"
+                        },
+                        report.protocol_version.as_deref().unwrap_or("none"),
+                        report.tool_count,
+                        report.resource_count,
+                        report.prompt_count
+                    );
+                }
+                if !report.ok {
+                    return Err(WireError::ValidationFailed(
+                        "MCP endpoint diagnostic failed".into(),
+                    ));
+                }
+                Ok(())
+            }
+            McpCmd::Config {
+                client,
+                url,
+                token,
+                transport,
+            } => {
+                let snippet = render_client_config(&client, &url, token.as_deref(), &transport)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&snippet).unwrap());
+                } else {
+                    println!(
+                        "# {} ({}) -> {}\n# {}\n\n{}",
+                        snippet.client,
+                        snippet.transport,
+                        snippet.target_file,
+                        snippet.note,
+                        snippet.content
+                    );
+                }
+                Ok(())
+            }
+        },
         Commands::Capabilities => {
             let cap = PlatformCapabilityMatrix::detect();
             println!("{}", serde_json::to_string_pretty(&cap).unwrap());

@@ -703,5 +703,121 @@ fn regression_multihomed_source_ip_and_inverted_port_range_and_vlan_isolation() 
     );
 }
 
+/// End-to-end verification that external AI agents connect via Streamable HTTP `/mcp`
+/// OR the `McpBridge` (`nerowire mcp connect`) directly to an authenticated running
+/// Nero Wire app/server, driving live UI sync events and tracking active sessions.
+#[test]
+fn live_mcp_bridge_and_doctor_connect_agent_to_authenticated_running_app() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "nw-test-bearer-secret-9988".to_string();
+    let cfg = wire_api::ApiConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        auth_token: Some(token.clone()),
+        data_dir: tmp.path().to_path_buf(),
+        web_dir: None,
+        templates_dir: Some(repo_root().join("templates")),
+        rate_limit_per_min: 1200,
+    };
+    let state = wire_api::AppState::new(&cfg);
+    let mut rx = state.events_tx.subscribe();
+    let cfg_clone = cfg.clone();
+    let state_clone = state.clone();
+
+    let (bound_addr, shutdown_tx) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx_stop) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = wire_api::serve_on_listener(listener, cfg_clone, state_clone, rx_stop).await;
+        });
+        (addr, tx)
+    });
+
+    let base_url = format!("http://{bound_addr}");
+
+    // 1. Unauthenticated doctor check MUST fail auth and return an actionable hint
+    let unauth = wire_mcp::probe_mcp_endpoint(&base_url, None);
+    assert!(
+        !unauth.ok,
+        "unauthenticated MCP probe must fail when auth_token is set"
+    );
+    assert!(unauth
+        .hints
+        .iter()
+        .any(|h| h.contains("token") || h.contains("Bearer")));
+
+    // 2. Authenticated doctor check MUST pass all Streamable HTTP 2025-03-26 checks
+    let ok_report = wire_mcp::probe_mcp_endpoint(&base_url, Some(&token));
+    assert!(
+        ok_report.ok,
+        "authenticated MCP doctor failed: {:?}",
+        ok_report.checks
+    );
+    assert_eq!(ok_report.protocol_version.as_deref(), Some("2025-03-26"));
+    assert!(ok_report.session_id_issued);
+    assert_eq!(ok_report.tool_count, 44);
+    assert_eq!(ok_report.prompt_count, 5);
+
+    // 3. Stdio-to-HTTP Bridge (`nerowire mcp connect`) connects & drives the running app live!
+    let mut bridge = wire_mcp::McpBridge::new(&base_url, Some(token));
+    let init_res = bridge.forward_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"claude-code-test","version":"1.2.0"}}}"#,
+    );
+    assert_eq!(init_res.len(), 1);
+    let init_v: serde_json::Value = serde_json::from_str(&init_res[0]).unwrap();
+    assert_eq!(init_v["result"]["protocolVersion"], "2025-03-26");
+
+    // Notification returns 202 Accepted -> zero stdout frames
+    let notif_res =
+        bridge.forward_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    assert!(notif_res.is_empty());
+
+    // Launch a template through the bridge -> must appear immediately in AppState!
+    let launch_res = bridge.forward_message(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"launch_template","arguments":{"template_name":"01-home-network","lab_id":"agent-live-lab"}}}"#,
+    );
+    let launch_v: serde_json::Value = serde_json::from_str(&launch_res[0]).unwrap();
+    assert_eq!(launch_v["result"]["isError"], false);
+    assert!(
+        state.manager.lock().unwrap().get("agent-live-lab").is_ok(),
+        "lab created via MCP bridge must exist live in shared AppState"
+    );
+
+    // Run auto_layout_topology, focus_node, and trace_packet through the bridge
+    let layout_res = bridge.forward_message(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"auto_layout_topology","arguments":{"lab_id":"agent-live-lab"}}}"#,
+    );
+    let layout_v: serde_json::Value = serde_json::from_str(&layout_res[0]).unwrap();
+    assert_eq!(layout_v["result"]["isError"], false);
+
+    let focus_res = bridge.forward_message(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"focus_node","arguments":{"lab_id":"agent-live-lab","node_id":"laptop","panel":"inspector"}}}"#,
+    );
+    let focus_v: serde_json::Value = serde_json::from_str(&focus_res[0]).unwrap();
+    assert_eq!(focus_v["result"]["isError"], false);
+
+    // Verify active MCP session & activity feed are visible to the UI
+    let sessions = state.mcp_sessions.lock().unwrap();
+    assert!(
+        sessions
+            .values()
+            .any(|s| s.client_name == "claude-code-test" && s.tool_calls >= 3),
+        "expected connected agent session tracked in AppState"
+    );
+    drop(sessions);
+
+    // Verify global live WS bus received lab_created + ui_focus_node
+    let mut seen_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen_events.push(ev.event_type);
+    }
+    assert!(seen_events.contains(&"mcp_session_connected".to_string()));
+    assert!(seen_events.contains(&"lab_created".to_string()));
+    assert!(seen_events.contains(&"ui_focus_node".to_string()));
+
+    let _ = shutdown_tx.send(());
+}
+
 #[allow(dead_code)]
 fn _keep_loss(_: PacketLoss) {}

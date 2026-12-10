@@ -103,24 +103,36 @@ impl<'a> McpContext<'a> {
         let id = req.id?;
 
         let response = match req.method.as_str() {
-            "initialize" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                        "prompts": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "nero-wire-mcp",
-                        "version": ENGINE_VERSION
-                    },
-                    "instructions": "Nero Wire MCP Server controls isolated virtual networks. Use `batch_operations` for atomic multi-step topology construction, `diagnose_connectivity` / `trace_packet` for deterministic root-cause analysis, and `nerowire://` resources to inspect YAML manifests and reports."
-                })),
-                error: None,
-            },
+            "initialize" => {
+                let requested = req
+                    .params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2025-03-26");
+                let negotiated = match requested {
+                    "2024-11-05" => "2024-11-05",
+                    _ => "2025-03-26",
+                };
+                JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": { "listChanged": true },
+                            "resources": { "subscribe": true, "listChanged": true },
+                            "prompts": { "listChanged": false },
+                            "logging": {}
+                        },
+                        "serverInfo": {
+                            "name": "nero-wire-mcp",
+                            "version": ENGINE_VERSION
+                        },
+                        "instructions": "Nero Wire MCP Server controls your live local or remote Nero Wire app. Use `get_active_lab` / `list_labs` to inspect open labs, `launch_template` or `batch_operations` to build networks, `auto_layout_topology` + `focus_lab` / `focus_node` to drive the live GUI, `trace_packet` to animate packets live, and `diagnose_connectivity` for deterministic root-cause analysis."
+                    })),
+                    error: None,
+                }
+            }
             "ping" => JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
@@ -1043,6 +1055,86 @@ impl<'a> McpContext<'a> {
                 let text = export_lab_report(&mut inst.engine, fmt, None, None)?;
                 Ok(json!({ "format": format!("{fmt:?}").to_lowercase(), "content": text }))
             }
+            "get_active_lab" => {
+                let labs = self.manager.list_labs();
+                let active = labs
+                    .iter()
+                    .find(|l| matches!(l.state, wire_runtime::LabState::Running))
+                    .or_else(|| labs.first())
+                    .cloned();
+                Ok(json!({
+                    "active_lab": active,
+                    "lab_count": labs.len(),
+                    "labs": labs,
+                }))
+            }
+            "focus_lab" => {
+                let lab_id = req_str("lab_id")?;
+                let inst = self.manager.get(&lab_id)?;
+                Ok(json!({
+                    "focused": true,
+                    "lab_id": lab_id,
+                    "project_name": inst.engine.topology.project.name,
+                    "node_count": inst.engine.topology.nodes.len(),
+                    "link_count": inst.engine.topology.links.len(),
+                }))
+            }
+            "focus_node" => {
+                let lab_id = req_str("lab_id")?;
+                let node_id = req_str("node_id")?;
+                let panel = args
+                    .get("panel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inspector");
+                let inst = self.manager.get(&lab_id)?;
+                let node =
+                    inst.engine.topology.node(&node_id).ok_or_else(|| {
+                        WireError::NotFound(format!("node '{node_id}' not found"))
+                    })?;
+                Ok(json!({
+                    "focused": true,
+                    "lab_id": lab_id,
+                    "node_id": node.id,
+                    "node_type": node.node_type,
+                    "panel": panel,
+                }))
+            }
+            "auto_layout_topology" => {
+                let lab_id = req_str("lab_id")?;
+                let inst = self.manager.get_mut(&lab_id)?;
+                let mut tier_counts = [0usize; 5];
+                let mut positions = Vec::new();
+                for node in &mut inst.engine.topology.nodes {
+                    let tier = match node.node_type {
+                        NodeType::Computer | NodeType::IotDevice | NodeType::Container => 0,
+                        NodeType::Switch => 1,
+                        NodeType::Firewall
+                        | NodeType::VpnGateway
+                        | NodeType::ProxyServer
+                        | NodeType::LoadBalancer => 2,
+                        NodeType::Router | NodeType::Layer3Switch | NodeType::InternetSimulator => {
+                            3
+                        }
+                        NodeType::Server
+                        | NodeType::WebServer
+                        | NodeType::DatabaseServer
+                        | NodeType::DnsServer
+                        | NodeType::DhcpServer
+                        | NodeType::Custom => 4,
+                    };
+                    let row = tier_counts[tier];
+                    tier_counts[tier] += 1;
+                    let x = 110.0 + (tier as f64) * 230.0;
+                    let y = 95.0 + (row as f64) * 140.0;
+                    node.position = Some(CanvasPos { x, y });
+                    positions.push(json!({ "node_id": node.id, "x": x, "y": y }));
+                }
+                Ok(json!({
+                    "lab_id": lab_id,
+                    "laid_out_nodes": positions.len(),
+                    "positions": positions,
+                }))
+            }
             other => Err(WireError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -1149,7 +1241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_exposes_40_tools_resources_prompts_and_atomic_batch_rollback() {
+    fn mcp_exposes_44_tools_resources_prompts_and_atomic_batch_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = McpConfig {
             data_dir: dir.path().to_path_buf(),
@@ -1157,13 +1249,20 @@ mod tests {
         };
         let mut srv = McpServer::new(cfg);
 
-        // 1. tools/list -> 40 annotated tools
+        // 0. initialize negotiates 2025-03-26
+        let init_raw = srv
+            .handle_raw_message(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test-agent","version":"1.0"}}}"#)
+            .unwrap();
+        let init_json: Value = serde_json::from_str(&init_raw).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        // 1. tools/list -> 44 annotated tools
         let list_raw = srv
             .handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .unwrap();
         let list_json: Value = serde_json::from_str(&list_raw).unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 44);
         assert!(tools[0]["annotations"].is_object());
 
         // 2. prompts/list & prompts/get

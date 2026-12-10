@@ -1,4 +1,4 @@
-//! Shared thread-safe application state, live broadcast bus, and rate-limiter.
+//! Shared thread-safe application state, live broadcast bus, MCP session registry, and rate-limiter.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,34 @@ pub struct LiveStreamEvent {
     pub payload: serde_json::Value,
 }
 
+/// Metadata tracked for each connected MCP Streamable HTTP agent session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSessionInfo {
+    pub session_id: String,
+    pub client_name: String,
+    pub client_version: String,
+    pub protocol_version: String,
+    pub connected_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub tool_calls: u64,
+    pub last_tool: Option<String>,
+}
+
+/// Recent MCP tool or protocol activity entry surfaced live in the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpActivityEntry {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub session_id: String,
+    pub client_name: String,
+    pub method: String,
+    pub tool_name: Option<String>,
+    pub lab_id: Option<String>,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub summary: String,
+}
+
 /// Sliding-window in-memory rate limiter for API protection.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
@@ -82,12 +110,15 @@ impl RateLimiter {
 /// Shared state held across all REST, WebSocket, SSE, and MCP handlers.
 pub struct AppState {
     pub started_at: DateTime<Utc>,
+    pub bind_addr: String,
     pub manager: Mutex<LabManager>,
     pub snapshots: Mutex<SnapshotStore>,
     pub audit: Mutex<AuditLogger>,
     pub plugins: Mutex<PluginRegistry>,
     pub last_benchmarks: Mutex<HashMap<String, Vec<BenchmarkReport>>>,
     pub last_chaos: Mutex<HashMap<String, ChaosReport>>,
+    pub mcp_sessions: Mutex<HashMap<String, McpSessionInfo>>,
+    pub mcp_activity: Mutex<VecDeque<McpActivityEntry>>,
     pub rate_limiter: Mutex<RateLimiter>,
     pub auth_token: Option<String>,
     pub templates_dir: Option<PathBuf>,
@@ -101,12 +132,15 @@ impl AppState {
         let audit_file = config.data_dir.join("audit.jsonl");
         Arc::new(Self {
             started_at: Utc::now(),
+            bind_addr: config.bind_addr.clone(),
             manager: Mutex::new(LabManager::new()),
             snapshots: Mutex::new(SnapshotStore::new(snap_dir)),
             audit: Mutex::new(AuditLogger::with_file(audit_file)),
             plugins: Mutex::new(PluginRegistry::with_builtin_examples()),
             last_benchmarks: Mutex::new(HashMap::new()),
             last_chaos: Mutex::new(HashMap::new()),
+            mcp_sessions: Mutex::new(HashMap::new()),
+            mcp_activity: Mutex::new(VecDeque::with_capacity(200)),
             rate_limiter: Mutex::new(RateLimiter::new(config.rate_limit_per_min)),
             auth_token: config.auth_token.clone(),
             templates_dir: config.templates_dir.clone(),
@@ -121,5 +155,19 @@ impl AppState {
             timestamp: Utc::now(),
             payload,
         });
+    }
+
+    pub fn record_mcp_activity(&self, entry: McpActivityEntry) {
+        if let Ok(mut log) = self.mcp_activity.lock() {
+            if log.len() >= 200 {
+                log.pop_front();
+            }
+            log.push_back(entry.clone());
+        }
+        self.emit(
+            "*",
+            "mcp_activity",
+            serde_json::to_value(&entry).unwrap_or_default(),
+        );
     }
 }

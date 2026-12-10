@@ -13,9 +13,19 @@ pub fn openapi_spec() -> serde_json::Value {
         },
         "servers": [{ "url": "http://127.0.0.1:7878", "description": "Local Loopback Server (default)" }],
         "paths": {
-            "/mcp": { "post": { "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint (40 tools, resources, prompts; shares live AppState with Web UI)" } },
-            "/api/v1/mcp": { "post": { "summary": "Versioned alias for Streamable HTTP MCP JSON-RPC 2.0 endpoint" } },
-            "/api/v1/health": { "get": { "summary": "Server health and runtime capability summary" } },
+            "/mcp": {
+                "post": { "summary": "Streamable HTTP MCP 2025-03-26 JSON-RPC 2.0 endpoint (44 tools, resources, prompts; shares live AppState with Web/Desktop UI)" },
+                "get": { "summary": "Streamable HTTP MCP SSE notification stream for connected AI agents" },
+                "delete": { "summary": "Close an active Mcp-Session-Id cleanly" }
+            },
+            "/api/v1/mcp": {
+                "post": { "summary": "Versioned alias for Streamable HTTP MCP JSON-RPC 2.0 endpoint" },
+                "get": { "summary": "Versioned alias for MCP SSE stream" },
+                "delete": { "summary": "Versioned alias for MCP session teardown" }
+            },
+            "/api/v1/mcp/status": { "get": { "summary": "Inspect live connected MCP AI agent sessions, recent agent tool activity, and endpoint configuration" } },
+            "/api/v1/ws": { "get": { "summary": "Global live WebSocket bus broadcasting lab creation, UI focus commands, packet traces, and MCP agent activity" } },
+            "/api/v1/health": { "get": { "summary": "Server health, auth requirement, MCP status, and runtime capability summary" } },
             "/api/v1/openapi.json": { "get": { "summary": "OpenAPI 3.1 specification" } },
             "/api/v1/capabilities": { "get": { "summary": "Host Platform Capability Matrix" } },
             "/api/v1/templates": { "get": { "summary": "List available built-in lab templates" } },

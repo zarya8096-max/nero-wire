@@ -630,5 +630,53 @@ pub fn tool_definitions() -> Vec<ToolSpec> {
                 }
             }),
         },
+        ToolSpec {
+            name: "get_active_lab",
+            scope: PermissionScope::Read,
+            annotations: ToolAnnotations::read_only(),
+            description: "Inspect labs currently open on the connected Nero Wire app/server and identify the primary active lab.",
+            input_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolSpec {
+            name: "focus_lab",
+            scope: PermissionScope::Read,
+            annotations: ToolAnnotations::mutate(false, true),
+            description: "Switch the connected Nero Wire Desktop/Web UI live to a specific lab so the user watches your changes in real time.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["lab_id"],
+                "properties": {
+                    "lab_id": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "focus_node",
+            scope: PermissionScope::Read,
+            annotations: ToolAnnotations::mutate(false, true),
+            description: "Highlight and select a specific node in the connected Nero Wire Desktop/Web UI and optionally open an analysis panel.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["lab_id", "node_id"],
+                "properties": {
+                    "lab_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "panel": { "type": "string", "enum": ["inspector", "doctor", "benchmark", "chaos", "terminal"] }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "auto_layout_topology",
+            scope: PermissionScope::Mutate,
+            annotations: ToolAnnotations::mutate(false, true),
+            description: "Compute clean layered canvas coordinates for every node in a lab (Endpoints -> Switching -> Security -> Routing -> Core Services) so topologies render crisply in the UI.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["lab_id"],
+                "properties": {
+                    "lab_id": { "type": "string" }
+                }
+            }),
+        },
     ]
 }

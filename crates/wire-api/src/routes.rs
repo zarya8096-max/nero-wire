@@ -1,10 +1,10 @@
 //! Axum HTTP v1, WebSocket, and Server-Sent Events route handlers.
 
 use crate::openapi::openapi_spec;
-use crate::state::{ApiConfig, AppState};
+use crate::state::{ApiConfig, AppState, McpActivityEntry, McpSessionInfo};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -140,25 +140,41 @@ pub fn build_router(state: Arc<AppState>, config: &ApiConfig) -> Router {
             post(restore_snapshot),
         )
         .route("/labs/:id/report", get(export_report))
-        .route("/mcp", post(handle_http_mcp))
+        .route("/ws", get(global_ws_handler))
+        .route("/mcp/status", get(get_mcp_status))
+        .route(
+            "/mcp",
+            post(handle_http_mcp)
+                .get(handle_mcp_sse)
+                .delete(handle_mcp_delete),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_rate_limit,
         ));
 
-    let mcp_root =
-        Router::new()
-            .route("/mcp", post(handle_http_mcp))
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                auth_and_rate_limit,
-            ));
+    let mcp_root = Router::new()
+        .route(
+            "/mcp",
+            post(handle_http_mcp)
+                .get(handle_mcp_sse)
+                .delete(handle_mcp_delete),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_and_rate_limit,
+        ));
+
+    let cors = CorsLayer::permissive().expose_headers([
+        HeaderName::from_static("mcp-session-id"),
+        HeaderName::from_static("mcp-protocol-version"),
+    ]);
 
     let mut root = Router::new()
         .nest("/api/v1", api)
         .merge(mcp_root)
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
     if let Some(ref web_dir) = config.web_dir {
@@ -186,8 +202,20 @@ async fn auth_and_rate_limit(
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            let x_api_key = req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let query_token = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("token=")));
             let expected_hdr = format!("Bearer {expected}");
-            if auth_hdr != expected_hdr {
+            let ok = auth_hdr == expected_hdr
+                || x_api_key == expected.as_str()
+                || (path.ends_with("/ws") && query_token == Some(expected.as_str()));
+            if !ok {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(serde_json::json!({
@@ -217,12 +245,20 @@ async fn auth_and_rate_limit(
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mgr = state.manager.lock().unwrap();
+    let mcp_sessions = state.mcp_sessions.lock().map(|m| m.len()).unwrap_or(0);
     Json(serde_json::json!({
         "status": "ok",
         "engine": "nero-wire",
         "version": ENGINE_VERSION,
         "started_at": state.started_at,
+        "auth_required": state.auth_token.is_some(),
         "active_labs": mgr.list_labs().len(),
+        "mcp": {
+            "endpoint": "/mcp",
+            "protocol_versions": ["2025-03-26", "2024-11-05"],
+            "tool_count": wire_mcp::tool_definitions().len(),
+            "active_sessions": mcp_sessions,
+        },
         "capabilities": mgr.capabilities(),
     }))
 }
@@ -1542,18 +1578,176 @@ async fn export_report(
     Ok(([(header::CONTENT_TYPE, ctype)], body).into_response())
 }
 
-/// Live Streamable HTTP MCP JSON-RPC 2.0 endpoint sharing state with REST API and Web UI.
-async fn handle_http_mcp(State(state): State<Arc<AppState>>, body: String) -> impl IntoResponse {
+/// Global WebSocket endpoint broadcasting lab lifecycle, UI focus commands,
+/// live packet traces, and connected MCP AI agent activity to the open Desktop/Web UI.
+async fn global_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_global_ws(socket, state))
+}
+
+async fn handle_global_ws(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut rx = state.events_tx.subscribe();
+    let init_payload = {
+        let sessions: Vec<McpSessionInfo> = state
+            .mcp_sessions
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        let activity: Vec<McpActivityEntry> = state
+            .mcp_activity
+            .lock()
+            .map(|q| q.iter().rev().take(30).cloned().collect())
+            .unwrap_or_default();
+        serde_json::json!({
+            "event_type": "mcp_status_snapshot",
+            "lab_id": "*",
+            "payload": {
+                "active_sessions": sessions,
+                "recent_activity": activity,
+            }
+        })
+        .to_string()
+    };
+    let _ = socket.send(Message::Text(init_payload)).await;
+
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Ok(e) => {
+                        if let Ok(text) = serde_json::to_string(&e) {
+                            if socket.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Returns live MCP Streamable HTTP status, active connected agent sessions, and recent agent activity.
+async fn get_mcp_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let mut sessions: Vec<McpSessionInfo> = state
+        .mcp_sessions
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.last_seen_at));
+    let activity: Vec<McpActivityEntry> = state
+        .mcp_activity
+        .lock()
+        .map(|q| q.iter().rev().take(50).cloned().collect())
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "endpoint": "/mcp",
+        "versioned_endpoint": "/api/v1/mcp",
+        "bind_addr": state.bind_addr,
+        "auth_required": state.auth_token.is_some(),
+        "protocol_versions": ["2025-03-26", "2024-11-05"],
+        "tool_count": wire_mcp::tool_definitions().len(),
+        "active_sessions": sessions,
+        "recent_activity": activity,
+    }))
+}
+
+/// Live Streamable HTTP MCP 2025-03-26 JSON-RPC 2.0 endpoint sharing live AppState with Web & Desktop UI.
+async fn handle_http_mcp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let started = std::time::Instant::now();
     let default_scopes = wire_mcp::McpConfig::default().allowed_scopes;
-    let maybe_lab_id = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| {
-            v.get("params")
-                .and_then(|p| p.get("arguments"))
-                .and_then(|a| a.get("lab_id"))
-                .and_then(|s| s.as_str())
-                .map(String::from)
-        });
+
+    let parsed_req = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let method = parsed_req
+        .as_ref()
+        .and_then(|v| v.get("method"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let tool_name = if method == "tools/call" {
+        parsed_req
+            .as_ref()
+            .and_then(|v| v.pointer("/params/name"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    } else {
+        None
+    };
+    let args_lab_id = parsed_req
+        .as_ref()
+        .and_then(|v| v.pointer("/params/arguments/lab_id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let incoming_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let session_id = incoming_sid.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    // Register or update connected MCP agent session
+    let mut client_name = "mcp-agent".to_string();
+    {
+        let now = chrono::Utc::now();
+        if let Ok(mut map) = state.mcp_sessions.lock() {
+            let entry = map
+                .entry(session_id.clone())
+                .or_insert_with(|| McpSessionInfo {
+                    session_id: session_id.clone(),
+                    client_name: "mcp-http-client".to_string(),
+                    client_version: "unknown".to_string(),
+                    protocol_version: "2025-03-26".to_string(),
+                    connected_at: now,
+                    last_seen_at: now,
+                    tool_calls: 0,
+                    last_tool: None,
+                });
+            entry.last_seen_at = now;
+            if method == "initialize" {
+                if let Some(n) = parsed_req
+                    .as_ref()
+                    .and_then(|v| v.pointer("/params/clientInfo/name"))
+                    .and_then(|v| v.as_str())
+                {
+                    entry.client_name = n.to_string();
+                }
+                if let Some(ver) = parsed_req
+                    .as_ref()
+                    .and_then(|v| v.pointer("/params/clientInfo/version"))
+                    .and_then(|v| v.as_str())
+                {
+                    entry.client_version = ver.to_string();
+                }
+                if let Some(pv) = parsed_req
+                    .as_ref()
+                    .and_then(|v| v.pointer("/params/protocolVersion"))
+                    .and_then(|v| v.as_str())
+                {
+                    entry.protocol_version = pv.to_string();
+                }
+            }
+            if let Some(ref tn) = tool_name {
+                entry.tool_calls += 1;
+                entry.last_tool = Some(tn.clone());
+            }
+            client_name = entry.client_name.clone();
+        }
+    }
 
     let response = {
         let mut mgr = state.manager.lock().unwrap();
@@ -1565,19 +1759,205 @@ async fn handle_http_mcp(State(state): State<Arc<AppState>>, body: String) -> im
             audit: &mut audit,
             allowed_scopes: &default_scopes,
             templates_dir: state.templates_dir.as_deref(),
-            actor_name: "mcp-http-client",
+            actor_name: &client_name,
         };
         ctx.handle_json_rpc(&body)
     };
 
-    if let Some(lid) = maybe_lab_id {
-        state.emit(&lid, "mcp_mutation", serde_json::json!({ "lab_id": lid }));
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let is_tool_err = response
+        .as_ref()
+        .and_then(|v| v.pointer("/result/isError"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || response.as_ref().and_then(|v| v.get("error")).is_some();
+
+    let structured = response
+        .as_ref()
+        .and_then(|v| v.pointer("/result/structuredContent"))
+        .cloned();
+
+    // Extract lab_id either from arguments or newly created lab result
+    let effective_lab_id = args_lab_id.or_else(|| {
+        structured
+            .as_ref()
+            .and_then(|s| s.get("id").or_else(|| s.get("lab_id")))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
+
+    // Emit live UI synchronization events over WebSocket!
+    if method == "initialize" {
+        if let Ok(map) = state.mcp_sessions.lock() {
+            if let Some(sess) = map.get(&session_id) {
+                state.emit(
+                    "*",
+                    "mcp_session_connected",
+                    serde_json::to_value(sess).unwrap_or_default(),
+                );
+            }
+        }
     }
 
-    match response {
+    if let Some(ref tn) = tool_name {
+        if !is_tool_err {
+            match tn.as_str() {
+                "create_lab" | "launch_template" => {
+                    if let Some(ref lid) = effective_lab_id {
+                        state.emit(
+                            "*",
+                            "lab_created",
+                            serde_json::json!({
+                                "lab_id": lid,
+                                "client": client_name,
+                                "tool": tn,
+                            }),
+                        );
+                        state.emit(
+                            lid,
+                            "mcp_mutation",
+                            serde_json::json!({ "lab_id": lid, "tool": tn }),
+                        );
+                    }
+                }
+                "focus_lab" => {
+                    if let Some(ref lid) = effective_lab_id {
+                        state.emit(
+                            "*",
+                            "ui_focus_lab",
+                            serde_json::json!({ "lab_id": lid, "client": client_name }),
+                        );
+                    }
+                }
+                "focus_node" => {
+                    if let Some(ref s) = structured {
+                        state.emit(
+                            "*",
+                            "ui_focus_node",
+                            serde_json::json!({
+                                "lab_id": s.get("lab_id"),
+                                "node_id": s.get("node_id"),
+                                "panel": s.get("panel"),
+                                "client": client_name,
+                            }),
+                        );
+                    }
+                }
+                "trace_packet" => {
+                    if let (Some(ref lid), Some(ref s)) = (&effective_lab_id, &structured) {
+                        state.emit(lid, "packet_traced", s.clone());
+                        state.emit(
+                            lid,
+                            "mcp_mutation",
+                            serde_json::json!({ "lab_id": lid, "tool": tn }),
+                        );
+                    }
+                }
+                _ => {
+                    if let Some(ref lid) = effective_lab_id {
+                        state.emit(
+                            lid,
+                            "mcp_mutation",
+                            serde_json::json!({ "lab_id": lid, "tool": tn, "client": client_name }),
+                        );
+                    }
+                }
+            }
+        }
+
+        state.record_mcp_activity(McpActivityEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            session_id: session_id.clone(),
+            client_name: client_name.clone(),
+            method: method.clone(),
+            tool_name: Some(tn.clone()),
+            lab_id: effective_lab_id.clone(),
+            ok: !is_tool_err,
+            duration_ms,
+            summary: format!(
+                "{}({}) -> {}",
+                tn,
+                effective_lab_id.as_deref().unwrap_or("global"),
+                if is_tool_err { "error" } else { "ok" }
+            ),
+        });
+    }
+
+    let mut resp = match response {
         Some(val) => (StatusCode::OK, Json(val)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
+    };
+
+    if let Ok(hv) = HeaderValue::from_str(&session_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("mcp-session-id"), hv);
     }
+    resp.headers_mut().insert(
+        HeaderName::from_static("mcp-protocol-version"),
+        HeaderValue::from_static("2025-03-26"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+/// Streamable HTTP MCP SSE endpoint (`GET /mcp`) delivering live JSON-RPC notifications
+/// (`notifications/message` & `notifications/resources/updated`) to connected agents.
+async fn handle_mcp_sse(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events_tx.subscribe();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let notification = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {
+                            "level": "info",
+                            "logger": "nero-wire",
+                            "data": ev,
+                        }
+                    });
+                    let sse = Event::default()
+                        .event("message")
+                        .data(notification.to_string());
+                    return Some((Ok(sse), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// Clean MCP session teardown (`DELETE /mcp`) removing the session from the active registry.
+async fn handle_mcp_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+    {
+        let removed = state
+            .mcp_sessions
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&sid));
+        if let Some(sess) = removed {
+            state.emit(
+                "*",
+                "mcp_session_disconnected",
+                serde_json::to_value(&sess).unwrap_or_default(),
+            );
+        }
+    }
+    StatusCode::NO_CONTENT
 }
 
 #[allow(dead_code)]
