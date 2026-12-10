@@ -1,0 +1,21 @@
+[package]
+name = "wire-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sandboxed project storage, Configuration vs SimulationRuntime snapshots, snapshot diff/replay, and security audit logging for Nero Wire"
+
+[dependencies]
+wire-core.workspace = true
+wire-topology.workspace = true
+wire-simulator.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
