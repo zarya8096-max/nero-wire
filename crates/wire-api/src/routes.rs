@@ -8,7 +8,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,7 @@ pub fn build_router(state: Arc<AppState>, config: &ApiConfig) -> Router {
         .route("/labs", get(list_labs).post(create_lab))
         .route("/labs/:id", get(get_lab).delete(delete_lab))
         .route("/labs/:id/topology", get(get_topology).put(put_topology))
+        .route("/labs/:id/topology/yaml", post(put_topology_yaml))
         .route("/labs/:id/validate", post(validate_lab))
         .route("/labs/:id/start", post(start_lab))
         .route("/labs/:id/stop", post(stop_lab))
@@ -98,7 +99,15 @@ pub fn build_router(state: Arc<AppState>, config: &ApiConfig) -> Router {
         )
         .route("/labs/:id/nodes/:node_id/exec", post(exec_node_command))
         .route("/labs/:id/nodes/:node_id/routes", post(add_route))
+        .route(
+            "/labs/:id/nodes/:node_id/routes/:route_idx",
+            delete(delete_route),
+        )
         .route("/labs/:id/nodes/:node_id/firewall", post(add_firewall_rule))
+        .route(
+            "/labs/:id/nodes/:node_id/firewall/:rule_id",
+            delete(delete_firewall_rule),
+        )
         .route("/labs/:id/links", get(list_links).post(add_link))
         .route(
             "/labs/:id/links/:link_id",
@@ -131,13 +140,23 @@ pub fn build_router(state: Arc<AppState>, config: &ApiConfig) -> Router {
             post(restore_snapshot),
         )
         .route("/labs/:id/report", get(export_report))
+        .route("/mcp", post(handle_http_mcp))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_and_rate_limit,
         ));
 
+    let mcp_root =
+        Router::new()
+            .route("/mcp", post(handle_http_mcp))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth_and_rate_limit,
+            ));
+
     let mut root = Router::new()
         .nest("/api/v1", api)
+        .merge(mcp_root)
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -385,6 +404,8 @@ async fn delete_lab(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     state.manager.lock().unwrap().delete_lab(&id)?;
+    state.last_benchmarks.lock().unwrap().remove(&id);
+    state.last_chaos.lock().unwrap().remove(&id);
     state.emit(&id, "lab_deleted", serde_json::json!({ "id": id }));
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }
@@ -419,9 +440,37 @@ async fn put_topology(
     let inst = mgr.get_mut(&id)?;
     inst.engine.topology = topo;
     let validation = TopologyValidator::validate(&inst.engine.topology);
+    let info = inst.info();
+    drop(mgr);
+    state.emit(&id, "topology_updated", serde_json::json!({ "lab_id": id }));
     Ok(Json(serde_json::json!({
-        "info": inst.info(),
+        "info": info,
         "validation": validation,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RawYamlReq {
+    yaml: String,
+}
+
+async fn put_topology_yaml(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<RawYamlReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (topo, warnings) = Topology::from_yaml_str(&req.yaml)?;
+    let mut mgr = state.manager.lock().unwrap();
+    let inst = mgr.get_mut(&id)?;
+    inst.engine.topology = topo;
+    let validation = TopologyValidator::validate(&inst.engine.topology);
+    let info = inst.info();
+    drop(mgr);
+    state.emit(&id, "topology_updated", serde_json::json!({ "lab_id": id }));
+    Ok(Json(serde_json::json!({
+        "info": info,
+        "validation": validation,
+        "warnings": warnings,
     })))
 }
 
@@ -723,7 +772,37 @@ async fn add_route(
         .node_mut(&node_id)
         .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
     node.routes.push(route.clone());
+    drop(mgr);
+    state.emit(
+        &id,
+        "topology_updated",
+        serde_json::json!({ "node_id": node_id }),
+    );
     Ok(Json(serde_json::to_value(route).unwrap_or_default()))
+}
+
+async fn delete_route(
+    State(state): State<Arc<AppState>>,
+    Path((id, node_id, route_idx)): Path<(String, String, usize)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut mgr = state.manager.lock().unwrap();
+    let inst = mgr.get_mut(&id)?;
+    let node = inst
+        .engine
+        .topology
+        .node_mut(&node_id)
+        .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
+    if route_idx >= node.routes.len() {
+        return Err(WireError::NotFound(format!("route index {route_idx} out of range")).into());
+    }
+    node.routes.remove(route_idx);
+    drop(mgr);
+    state.emit(
+        &id,
+        "topology_updated",
+        serde_json::json!({ "node_id": node_id }),
+    );
+    Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
 async fn add_firewall_rule(
@@ -739,7 +818,40 @@ async fn add_firewall_rule(
         .node_mut(&node_id)
         .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
     node.firewall_rules.push(rule.clone());
+    drop(mgr);
+    state.emit(
+        &id,
+        "topology_updated",
+        serde_json::json!({ "node_id": node_id }),
+    );
     Ok(Json(serde_json::to_value(rule).unwrap_or_default()))
+}
+
+async fn delete_firewall_rule(
+    State(state): State<Arc<AppState>>,
+    Path((id, node_id, rule_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut mgr = state.manager.lock().unwrap();
+    let inst = mgr.get_mut(&id)?;
+    let node = inst
+        .engine
+        .topology
+        .node_mut(&node_id)
+        .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
+    let prev = node.firewall_rules.len();
+    node.firewall_rules.retain(|r| r.id != rule_id);
+    if node.firewall_rules.len() == prev {
+        return Err(WireError::NotFound(format!("firewall rule '{rule_id}' not found")).into());
+    }
+    drop(mgr);
+    state.emit(
+        &id,
+        "topology_updated",
+        serde_json::json!({ "node_id": node_id }),
+    );
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "rule_id": rule_id }),
+    ))
 }
 
 async fn list_links(
@@ -1428,6 +1540,44 @@ async fn export_report(
         ReportFormat::Html => "text/html; charset=utf-8",
     };
     Ok(([(header::CONTENT_TYPE, ctype)], body).into_response())
+}
+
+/// Live Streamable HTTP MCP JSON-RPC 2.0 endpoint sharing state with REST API and Web UI.
+async fn handle_http_mcp(State(state): State<Arc<AppState>>, body: String) -> impl IntoResponse {
+    let default_scopes = wire_mcp::McpConfig::default().allowed_scopes;
+    let maybe_lab_id = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("params")
+                .and_then(|p| p.get("arguments"))
+                .and_then(|a| a.get("lab_id"))
+                .and_then(|s| s.as_str())
+                .map(String::from)
+        });
+
+    let response = {
+        let mut mgr = state.manager.lock().unwrap();
+        let mut snaps = state.snapshots.lock().unwrap();
+        let mut audit = state.audit.lock().unwrap();
+        let mut ctx = wire_mcp::McpContext {
+            manager: &mut mgr,
+            snapshots: &mut snaps,
+            audit: &mut audit,
+            allowed_scopes: &default_scopes,
+            templates_dir: state.templates_dir.as_deref(),
+            actor_name: "mcp-http-client",
+        };
+        ctx.handle_json_rpc(&body)
+    };
+
+    if let Some(lid) = maybe_lab_id {
+        state.emit(&lid, "mcp_mutation", serde_json::json!({ "lab_id": lid }));
+    }
+
+    match response {
+        Some(val) => (StatusCode::OK, Json(val)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 #[allow(dead_code)]

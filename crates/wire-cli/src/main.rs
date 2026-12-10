@@ -287,7 +287,18 @@ enum ReportCmd {
 
 #[derive(Subcommand, Debug)]
 enum McpCmd {
-    Serve,
+    /// Serve Model Context Protocol JSON-RPC 2.0 over stdio (or optional authenticated HTTP).
+    Serve {
+        /// Optional templates directory for `list_templates` and `launch_template` tools.
+        #[arg(long)]
+        templates_dir: Option<PathBuf>,
+        /// Optional HTTP bind address for Streamable HTTP MCP transport (e.g. 127.0.0.1:7879).
+        #[arg(long)]
+        http: Option<String>,
+        /// Optional Bearer token (required when `--http` binds outside loopback).
+        #[arg(long, env = "NEROWIRE_API_TOKEN")]
+        token: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -1096,14 +1107,37 @@ routes:
             wire_api::serve(cfg, state).await
         }
         Commands::Mcp {
-            action: McpCmd::Serve,
+            action:
+                McpCmd::Serve {
+                    templates_dir,
+                    http,
+                    token,
+                },
         } => {
-            let cfg = McpConfig {
-                data_dir: cli.state_dir,
-                ..Default::default()
-            };
-            let mut srv = McpServer::new(cfg);
-            srv.serve_stdio()
+            let tpl = templates_dir.or_else(|| {
+                let p = PathBuf::from("templates");
+                p.exists().then_some(p)
+            });
+            if let Some(bind_addr) = http {
+                let cfg = ApiConfig {
+                    bind_addr,
+                    auth_token: token,
+                    data_dir: cli.state_dir,
+                    web_dir: None,
+                    templates_dir: tpl,
+                    rate_limit_per_min: 1200,
+                };
+                let state = AppState::new(&cfg);
+                wire_api::serve(cfg, state).await
+            } else {
+                let cfg = McpConfig {
+                    data_dir: cli.state_dir,
+                    templates_dir: tpl,
+                    ..Default::default()
+                };
+                let mut srv = McpServer::new(cfg);
+                srv.serve_stdio()
+            }
         }
         Commands::Capabilities => {
             let cap = PlatformCapabilityMatrix::detect();

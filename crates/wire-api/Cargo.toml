@@ -15,6 +15,7 @@ wire-runtime.workspace = true
 wire-analysis.workspace = true
 wire-storage.workspace = true
 wire-plugins.workspace = true
+wire-mcp.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

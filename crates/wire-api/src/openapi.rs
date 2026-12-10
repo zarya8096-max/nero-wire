@@ -13,6 +13,8 @@ pub fn openapi_spec() -> serde_json::Value {
         },
         "servers": [{ "url": "http://127.0.0.1:7878", "description": "Local Loopback Server (default)" }],
         "paths": {
+            "/mcp": { "post": { "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint (40 tools, resources, prompts; shares live AppState with Web UI)" } },
+            "/api/v1/mcp": { "post": { "summary": "Versioned alias for Streamable HTTP MCP JSON-RPC 2.0 endpoint" } },
             "/api/v1/health": { "get": { "summary": "Server health and runtime capability summary" } },
             "/api/v1/openapi.json": { "get": { "summary": "OpenAPI 3.1 specification" } },
             "/api/v1/capabilities": { "get": { "summary": "Host Platform Capability Matrix" } },
@@ -30,6 +32,9 @@ pub fn openapi_spec() -> serde_json::Value {
             "/api/v1/labs/{id}/topology": {
                 "get": { "summary": "Fetch full topology (JSON or ?format=yaml)" },
                 "put": { "summary": "Replace lab topology" }
+            },
+            "/api/v1/labs/{id}/topology/yaml": {
+                "post": { "summary": "Validate and replace live lab topology from YAML manifest" }
             },
             "/api/v1/labs/{id}/validate": { "post": { "summary": "Run static topology validation and policy analyzer" } },
             "/api/v1/labs/{id}/start": { "post": { "summary": "Start lab simulation or isolated runtime" } },
@@ -49,7 +54,9 @@ pub fn openapi_spec() -> serde_json::Value {
             },
             "/api/v1/labs/{id}/nodes/{node_id}/exec": { "post": { "summary": "Run command inside isolated node console" } },
             "/api/v1/labs/{id}/nodes/{node_id}/routes": { "post": { "summary": "Add static route to node" } },
+            "/api/v1/labs/{id}/nodes/{node_id}/routes/{route_idx}": { "delete": { "summary": "Delete static route by index from node" } },
             "/api/v1/labs/{id}/nodes/{node_id}/firewall": { "post": { "summary": "Add firewall rule to node" } },
+            "/api/v1/labs/{id}/nodes/{node_id}/firewall/{rule_id}": { "delete": { "summary": "Delete firewall rule by ID from node" } },
             "/api/v1/labs/{id}/links": {
                 "get": { "summary": "List all links in a lab" },
                 "post": { "summary": "Connect two node interfaces with a new link" }
