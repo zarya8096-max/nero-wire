@@ -1,0 +1,16 @@
+{
+  "name": "@nerowire/sdk",
+  "version": "0.1.0",
+  "description": "Official TypeScript SDK for Nero Wire — Open Source Network Engineering, Simulation & Testing Platform",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test tests/sdk.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

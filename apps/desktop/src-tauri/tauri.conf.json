@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Nero Wire",
+  "version": "0.1.0",
+  "identifier": "dev.nerowire.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../web run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm --prefix ../web run build",
+    "frontendDist": "../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Nero Wire — Network Engineering & Simulation Workbench",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://127.0.0.1:7878 ws://127.0.0.1:7878; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["appimage", "deb", "nsis", "dmg"],
+    "shortDescription": "Open Source Network Engineering, Simulation & Testing Platform",
+    "longDescription": "Nero Wire lets network engineers, developers, researchers, and AI agents design, connect, simulate, and analyze complex isolated networks."
+  }
+}
