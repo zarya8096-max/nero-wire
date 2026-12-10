@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Node / Web / Desktop / SDK build outputs
+node_modules/
+apps/web/dist/
+apps/desktop/src-tauri/target/
+sdk/typescript/dist/
+sdk/python/__pycache__/
+sdk/python/.pytest_cache/
+sdk/python/*.egg-info/
+*.pyc
+
+# Local runtime state & captures
+.nerowire/
+*.pcap
+*.pcapng
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

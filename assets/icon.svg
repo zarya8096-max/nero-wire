@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Nero Wire Icon">
+  <title>Nero Wire Icon</title>
+  <rect x="0" y="0" width="64" height="64" rx="12" fill="#0F172A"/>
+  <path d="M16 48 V16 L48 48 V16" fill="none" stroke="#38BDF8" stroke-width="5" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="28.5" y="28.5" width="7" height="7" rx="1" fill="#F8FAFC"/>
+  <circle cx="16" cy="48" r="5.5" fill="#0F172A" stroke="#38BDF8" stroke-width="2.75"/>
+  <circle cx="16" cy="16" r="5.5" fill="#0F172A" stroke="#38BDF8" stroke-width="2.75"/>
+  <circle cx="48" cy="48" r="5.5" fill="#0F172A" stroke="#38BDF8" stroke-width="2.75"/>
+  <circle cx="48" cy="16" r="5.5" fill="#38BDF8" stroke="#F8FAFC" stroke-width="2"/>
+</svg>

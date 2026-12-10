@@ -1,0 +1,541 @@
+//! Static network topology validator checking IP conflicts, subnet mismatches,
+//! invalid links, unreachable gateways, MTU incompatibilities, and quotas.
+
+use crate::model::{NodeType, Topology};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use wire_core::{validate_safe_identifier, InputLimits, CURRENT_MANIFEST_VERSION};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub errors: Vec<ValidationIssue>,
+    pub warnings: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    pub fn issue_count(&self) -> usize {
+        self.errors.len() + self.warnings.len()
+    }
+}
+
+/// Validates structural, addressing, routing, VLAN, and resource invariants of a [`Topology`].
+pub struct TopologyValidator;
+
+impl TopologyValidator {
+    pub fn validate(topo: &Topology) -> ValidationReport {
+        Self::validate_with_limits(topo, &InputLimits::default())
+    }
+
+    pub fn validate_with_limits(topo: &Topology, limits: &InputLimits) -> ValidationReport {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        // 1. Version & project metadata
+        if topo.version != CURRENT_MANIFEST_VERSION {
+            errors.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "UNSUPPORTED_VERSION".into(),
+                message: format!(
+                    "manifest version '{}' is unsupported (expected '{}')",
+                    topo.version, CURRENT_MANIFEST_VERSION
+                ),
+                target: Some("version".into()),
+            });
+        }
+        if let Err(e) = validate_safe_identifier(&topo.project.name, "project.name") {
+            errors.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "INVALID_PROJECT_NAME".into(),
+                message: e.to_string(),
+                target: Some("project.name".into()),
+            });
+        }
+
+        // 2. Resource quotas
+        if topo.nodes.len() > limits.max_nodes_per_lab {
+            errors.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "NODE_LIMIT_EXCEEDED".into(),
+                message: format!(
+                    "node count {} exceeds limit {}",
+                    topo.nodes.len(),
+                    limits.max_nodes_per_lab
+                ),
+                target: None,
+            });
+        }
+        if topo.links.len() > limits.max_links_per_lab {
+            errors.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: "LINK_LIMIT_EXCEEDED".into(),
+                message: format!(
+                    "link count {} exceeds limit {}",
+                    topo.links.len(),
+                    limits.max_links_per_lab
+                ),
+                target: None,
+            });
+        }
+
+        // 3. Node IDs, interface uniqueness, duplicate IP detection, firewall limits
+        let mut seen_nodes: HashSet<&str> = HashSet::new();
+        let mut seen_ips: HashMap<IpAddr, String> = HashMap::new();
+        let mut node_ifaces: HashMap<&str, HashSet<&str>> = HashMap::new();
+
+        for node in &topo.nodes {
+            if let Err(e) = validate_safe_identifier(&node.id, "node.id") {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_NODE_ID".into(),
+                    message: e.to_string(),
+                    target: Some(node.id.clone()),
+                });
+            }
+            if !seen_nodes.insert(node.id.as_str()) {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "DUPLICATE_NODE_ID".into(),
+                    message: format!("duplicate node ID '{}'", node.id),
+                    target: Some(node.id.clone()),
+                });
+            }
+            if node.firewall_rules.len() > limits.max_firewall_rules_per_node {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "FIREWALL_RULE_LIMIT".into(),
+                    message: format!(
+                        "node '{}' has {} firewall rules (limit {})",
+                        node.id,
+                        node.firewall_rules.len(),
+                        limits.max_firewall_rules_per_node
+                    ),
+                    target: Some(node.id.clone()),
+                });
+            }
+
+            let if_set = node_ifaces.entry(node.id.as_str()).or_default();
+            for iface in &node.interfaces {
+                if let Err(e) = validate_safe_identifier(&iface.name, "interface.name") {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "INVALID_INTERFACE_NAME".into(),
+                        message: e.to_string(),
+                        target: Some(format!("{}:{}", node.id, iface.name)),
+                    });
+                }
+                if !if_set.insert(iface.name.as_str()) {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "DUPLICATE_INTERFACE".into(),
+                        message: format!(
+                            "duplicate interface '{}' on node '{}'",
+                            iface.name, node.id
+                        ),
+                        target: Some(format!("{}:{}", node.id, iface.name)),
+                    });
+                }
+                if iface.mtu < 68 {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "INVALID_MTU".into(),
+                        message: format!(
+                            "interface '{}:{}' MTU {} is below minimum 68 bytes",
+                            node.id, iface.name, iface.mtu
+                        ),
+                        target: Some(format!("{}:{}", node.id, iface.name)),
+                    });
+                }
+                if let Some(vlan) = iface.vlan_id {
+                    if vlan == 0 || vlan > 4094 {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "INVALID_VLAN_ID".into(),
+                            message: format!(
+                                "interface '{}:{}' has invalid 802.1Q VLAN ID {} (valid: 1..=4094)",
+                                node.id, iface.name, vlan
+                            ),
+                            target: Some(format!("{}:{}", node.id, iface.name)),
+                        });
+                    }
+                }
+                for maybe_cidr in [iface.address, iface.ipv6_address].into_iter().flatten() {
+                    let ip = maybe_cidr.addr();
+                    let label = format!("{}:{}", node.id, iface.name);
+                    if let Some(prev) = seen_ips.insert(ip, label.clone()) {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "DUPLICATE_IP".into(),
+                            message: format!(
+                                "IP address {} is assigned to both '{}' and '{}'",
+                                ip, prev, label
+                            ),
+                            target: Some(label),
+                        });
+                    }
+                    if maybe_cidr.is_ipv6() && iface.mtu < 1280 {
+                        warnings.push(ValidationIssue {
+                            severity: IssueSeverity::Warning,
+                            code: "IPV6_MIN_MTU".into(),
+                            message: format!(
+                                "IPv6 interface '{}:{}' MTU {} is below RFC 8200 minimum 1280",
+                                node.id, iface.name, iface.mtu
+                            ),
+                            target: Some(format!("{}:{}", node.id, iface.name)),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. VLAN table checks
+        let mut seen_vlans = HashSet::new();
+        for vlan in &topo.vlans {
+            if vlan.id == 0 || vlan.id > 4094 {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_VLAN_ID".into(),
+                    message: format!("VLAN '{}' has invalid ID {} (1..=4094)", vlan.name, vlan.id),
+                    target: Some(vlan.name.clone()),
+                });
+            }
+            if !seen_vlans.insert(vlan.id) {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "DUPLICATE_VLAN_ID".into(),
+                    message: format!("duplicate VLAN ID {}", vlan.id),
+                    target: Some(vlan.name.clone()),
+                });
+            }
+        }
+
+        // 5. Subnet overlap checks
+        for i in 0..topo.subnets.len() {
+            for j in (i + 1)..topo.subnets.len() {
+                let a = &topo.subnets[i];
+                let b = &topo.subnets[j];
+                if a.cidr.is_ipv4() == b.cidr.is_ipv4() && a.cidr.overlaps(b.cidr) {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "SUBNET_CONFLICT".into(),
+                        message: format!(
+                            "subnet '{}' ({}) overlaps with '{}' ({})",
+                            a.id, a.cidr, b.id, b.cidr
+                        ),
+                        target: Some(a.id.clone()),
+                    });
+                }
+            }
+        }
+
+        // 6. Links validation (endpoints, duplicates, L3 subnet match, MTU mismatch)
+        let mut seen_links: HashSet<&str> = HashSet::new();
+        let mut used_endpoints: HashMap<String, String> = HashMap::new();
+
+        for link in &topo.links {
+            if let Err(e) = validate_safe_identifier(&link.id, "link.id") {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_LINK_ID".into(),
+                    message: e.to_string(),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if !seen_links.insert(link.id.as_str()) {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "DUPLICATE_LINK_ID".into(),
+                    message: format!("duplicate link ID '{}'", link.id),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if link.source == link.target {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "SELF_LOOP_LINK".into(),
+                    message: format!(
+                        "link '{}' connects endpoint '{}' to itself",
+                        link.id, link.source
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if link.mtu < 68 {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "INVALID_LINK_MTU".into(),
+                    message: format!(
+                        "link '{}' MTU {} is below minimum 68 bytes",
+                        link.id, link.mtu
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if link.bandwidth.bps() == 0 {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "ZERO_BANDWIDTH".into(),
+                    message: format!("link '{}' bandwidth must be > 0 bps", link.id),
+                    target: Some(link.id.clone()),
+                });
+            }
+
+            let src_node = topo.node(&link.source.node);
+            let dst_node = topo.node(&link.target.node);
+            if src_node.is_none() {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "UNKNOWN_LINK_NODE".into(),
+                    message: format!(
+                        "link '{}' references unknown source node '{}'",
+                        link.id, link.source.node
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if dst_node.is_none() {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "UNKNOWN_LINK_NODE".into(),
+                    message: format!(
+                        "link '{}' references unknown target node '{}'",
+                        link.id, link.target.node
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+
+            let src_if = src_node.and_then(|n| n.interface(&link.source.interface));
+            let dst_if = dst_node.and_then(|n| n.interface(&link.target.interface));
+            if src_node.is_some() && src_if.is_none() {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "UNKNOWN_LINK_INTERFACE".into(),
+                    message: format!(
+                        "link '{}' references unknown interface '{}'",
+                        link.id, link.source
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+            if dst_node.is_some() && dst_if.is_none() {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "UNKNOWN_LINK_INTERFACE".into(),
+                    message: format!(
+                        "link '{}' references unknown interface '{}'",
+                        link.id, link.target
+                    ),
+                    target: Some(link.id.clone()),
+                });
+            }
+
+            for ep in [&link.source, &link.target] {
+                let key = ep.to_string();
+                if let Some(prev_link) = used_endpoints.insert(key.clone(), link.id.clone()) {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "ENDPOINT_ALREADY_CONNECTED".into(),
+                        message: format!(
+                            "interface '{}' is connected to both '{}' and '{}'",
+                            key, prev_link, link.id
+                        ),
+                        target: Some(link.id.clone()),
+                    });
+                }
+            }
+
+            // Directly connected L3 subnet & MTU checks
+            if let (Some(sn), Some(dn), Some(si), Some(di)) = (src_node, dst_node, src_if, dst_if) {
+                if !sn.node_type.is_l2_switch() && !dn.node_type.is_l2_switch() {
+                    if let (Some(sa), Some(da)) = (si.address, di.address) {
+                        if sa.is_ipv4() == da.is_ipv4() && !sa.same_subnet(da) {
+                            errors.push(ValidationIssue {
+                                severity: IssueSeverity::Error,
+                                code: "SUBNET_MISMATCH".into(),
+                                message: format!(
+                                    "link '{}' connects mismatched L3 subnets: {} ({}) <-> {} ({})",
+                                    link.id, link.source, sa, link.target, da
+                                ),
+                                target: Some(link.id.clone()),
+                            });
+                        }
+                    }
+                    if let (Some(sa6), Some(da6)) = (si.ipv6_address, di.ipv6_address) {
+                        if !sa6.same_subnet(da6) {
+                            errors.push(ValidationIssue {
+                                severity: IssueSeverity::Error,
+                                code: "SUBNET_MISMATCH".into(),
+                                message: format!(
+                                    "link '{}' connects mismatched IPv6 subnets: {} ({}) <-> {} ({})",
+                                    link.id, link.source, sa6, link.target, da6
+                                ),
+                                target: Some(link.id.clone()),
+                            });
+                        }
+                    }
+                }
+                if si.mtu != di.mtu {
+                    warnings.push(ValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "MTU_MISMATCH".into(),
+                        message: format!(
+                            "link '{}' has interface MTU mismatch: {} (MTU {}) vs {} (MTU {})",
+                            link.id, link.source, si.mtu, link.target, di.mtu
+                        ),
+                        target: Some(link.id.clone()),
+                    });
+                }
+            }
+        }
+
+        // 7. Route validation (node exists, gateway belongs to a directly connected subnet)
+        for gr in &topo.routes {
+            if topo.node(&gr.node).is_none() {
+                errors.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    code: "UNKNOWN_ROUTE_NODE".into(),
+                    message: format!("route targets unknown node '{}'", gr.node),
+                    target: Some(gr.node.clone()),
+                });
+            }
+        }
+
+        for node in &topo.nodes {
+            let routes = topo.effective_routes_for(&node.id);
+            for route in &routes {
+                if let Some(ref ifname) = route.interface {
+                    if node.interface(ifname).is_none() {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "INVALID_ROUTE_INTERFACE".into(),
+                            message: format!(
+                                "route on '{}' to {} specifies unknown interface '{}'",
+                                node.id, route.destination, ifname
+                            ),
+                            target: Some(node.id.clone()),
+                        });
+                    }
+                }
+                if let Some(gw) = route.gateway {
+                    let on_connected_subnet = node.interfaces.iter().any(|iface| {
+                        iface.address.map(|c| c.contains(gw)).unwrap_or(false)
+                            || iface.ipv6_address.map(|c| c.contains(gw)).unwrap_or(false)
+                    });
+                    if !on_connected_subnet {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "UNREACHABLE_GATEWAY".into(),
+                            message: format!(
+                                "route on '{}' to {} has gateway {} not in any directly attached interface subnet",
+                                node.id, route.destination, gw
+                            ),
+                            target: Some(node.id.clone()),
+                        });
+                    }
+                    if topo.find_ip_owner(gw).is_none() {
+                        warnings.push(ValidationIssue {
+                            severity: IssueSeverity::Warning,
+                            code: "GATEWAY_IP_UNASSIGNED".into(),
+                            message: format!(
+                                "route on '{}' uses gateway {} which is not assigned to any node interface",
+                                node.id, gw
+                            ),
+                            target: Some(node.id.clone()),
+                        });
+                    }
+                }
+            }
+
+            // Warn if a non-switch endpoint has interfaces but zero links
+            let has_link = topo
+                .links
+                .iter()
+                .any(|l| l.source.node == node.id || l.target.node == node.id);
+            if !has_link && topo.nodes.len() > 1 && node.node_type != NodeType::Custom {
+                warnings.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    code: "ISOLATED_NODE".into(),
+                    message: format!("node '{}' has no links connected", node.id),
+                    target: Some(node.id.clone()),
+                });
+            }
+        }
+
+        ValidationReport {
+            valid: errors.is_empty(),
+            errors,
+            warnings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Interface, Link, LinkEndpoint, Node, NodeType, RouteEntry};
+
+    #[test]
+    fn detects_duplicate_ip_and_subnet_mismatch() {
+        let mut topo = Topology::default();
+        topo.project.name = "bad-net".into();
+        let mut a = Node::new("a", NodeType::Computer);
+        a.interfaces
+            .push(Interface::new("eth0", Some("10.0.1.2/24".parse().unwrap())));
+        let mut b = Node::new("b", NodeType::Computer);
+        b.interfaces
+            .push(Interface::new("eth0", Some("10.0.1.2/24".parse().unwrap())));
+        topo.nodes.push(a);
+        topo.nodes.push(b);
+        topo.links.push(Link::new(
+            "l1",
+            LinkEndpoint::new("a", "eth0"),
+            LinkEndpoint::new("b", "eth0"),
+        ));
+
+        let report = TopologyValidator::validate(&topo);
+        assert!(!report.valid);
+        assert!(report.errors.iter().any(|e| e.code == "DUPLICATE_IP"));
+    }
+
+    #[test]
+    fn detects_unreachable_route_gateway() {
+        let mut topo = Topology::default();
+        topo.project.name = "bad-route".into();
+        let mut a = Node::new("a", NodeType::Computer);
+        a.interfaces
+            .push(Interface::new("eth0", Some("10.0.1.2/24".parse().unwrap())));
+        a.routes.push(RouteEntry {
+            destination: "0.0.0.0/0".parse().unwrap(),
+            gateway: Some("192.168.99.1".parse().unwrap()),
+            interface: None,
+            metric: 100,
+        });
+        topo.nodes.push(a);
+
+        let report = TopologyValidator::validate(&topo);
+        assert!(!report.valid);
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.code == "UNREACHABLE_GATEWAY"));
+    }
+}

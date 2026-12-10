@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wire-core",
+    "crates/wire-topology",
+    "crates/wire-packet",
+    "crates/wire-simulator",
+    "crates/wire-runtime",
+    "crates/wire-analysis",
+    "crates/wire-storage",
+    "crates/wire-plugins",
+    "crates/wire-api",
+    "crates/wire-mcp",
+    "crates/wire-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/zarya8096-max/nero-wire"
+
+[workspace.dependencies]
+wire-core = { path = "crates/wire-core", version = "0.1.0" }
+wire-topology = { path = "crates/wire-topology", version = "0.1.0" }
+wire-packet = { path = "crates/wire-packet", version = "0.1.0" }
+wire-simulator = { path = "crates/wire-simulator", version = "0.1.0" }
+wire-runtime = { path = "crates/wire-runtime", version = "0.1.0" }
+wire-analysis = { path = "crates/wire-analysis", version = "0.1.0" }
+wire-storage = { path = "crates/wire-storage", version = "0.1.0" }
+wire-plugins = { path = "crates/wire-plugins", version = "0.1.0" }
+wire-api = { path = "crates/wire-api", version = "0.1.0" }
+wire-mcp = { path = "crates/wire-mcp", version = "0.1.0" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+schemars = { version = "0.8", features = ["chrono", "uuid1"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+rand_chacha = "0.3"
+ipnet = { version = "2", features = ["serde"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["limit", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace", "limit"] }
+futures = "0.3"
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+sha2 = "0.10"
+hex = "0.4"
+libc = "0.2"
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

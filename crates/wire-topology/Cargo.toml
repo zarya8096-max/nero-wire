@@ -1,0 +1,19 @@
+[package]
+name = "wire-topology"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Network topology graph model, YAML/JSON schema, static validator, and firewall policy analyzer for Nero Wire"
+
+[dependencies]
+wire-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+schemars.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
