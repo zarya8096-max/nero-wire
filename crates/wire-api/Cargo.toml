@@ -1,0 +1,31 @@
+[package]
+name = "wire-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned Axum REST API v1, WebSocket/SSE live streaming, OpenAPI 3.1 spec, bearer auth, and Web UI host for Nero Wire"
+
+[dependencies]
+wire-core.workspace = true
+wire-topology.workspace = true
+wire-packet.workspace = true
+wire-simulator.workspace = true
+wire-runtime.workspace = true
+wire-analysis.workspace = true
+wire-storage.workspace = true
+wire-plugins.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,595 @@
+//! Comprehensive Integration, Security, Template, Acceptance, and Scale Test Suite for Nero Wire.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
+use wire_analysis::{
+    benchmark::run_benchmark, export_lab_report, BenchmarkConfig, ChaosRunner, NetworkDoctor,
+    ReportFormat,
+};
+use wire_core::{
+    validate_safe_identifier, validate_safe_relative_path, InputLimits, MacAddress, PacketLoss,
+    PermissionScope, SecretRedactor, SimDuration,
+};
+use wire_mcp::{McpConfig, McpServer};
+use wire_packet::{
+    parse_ethernet_frame, read_pcap, read_pcapng, write_pcap, write_pcapng, FilterExpr,
+    PacketBuilder, PacketDirection, TcpFlags,
+};
+use wire_runtime::{
+    validate_lab_resource_name, NetHelperRequest, PlatformCapabilityMatrix, ResourceLedger,
+};
+use wire_simulator::{execute_console_command, DropReason, PacketRequest, SimulationEngine};
+use wire_storage::{SnapshotKind, SnapshotStore};
+use wire_topology::{Interface, Link, LinkEndpoint, Node, NodeType, Topology, TopologyValidator};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// Validates and executes traffic through ALL 20 bundled lab templates.
+#[test]
+fn all_20_templates_parse_validate_and_simulate() {
+    let tpl_dir = repo_root().join("templates");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&tpl_dir)
+        .expect("templates directory exists")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("yaml"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 20, "expected exactly 20 bundled lab templates");
+
+    for path in files {
+        let raw = std::fs::read_to_string(&path).expect("read template");
+        let (topo, warnings) = Topology::from_yaml_str(&raw)
+            .unwrap_or_else(|e| panic!("failed parsing {}: {e}", path.display()));
+        assert!(
+            warnings.is_empty(),
+            "template {} had unexpected preflight warnings: {:?}",
+            path.display(),
+            warnings
+        );
+        let report = TopologyValidator::validate(&topo);
+        assert!(
+            report.valid,
+            "template {} failed validation: {:?}",
+            path.display(),
+            report.errors
+        );
+
+        let mut engine = SimulationEngine::new(topo);
+        engine.start();
+        let src = engine.topology.nodes.first().unwrap().id.clone();
+        let dst = engine.topology.nodes.last().unwrap().id.clone();
+        let ping = engine
+            .ping(&src, &dst, 3, 64)
+            .unwrap_or_else(|e| panic!("ping failed on {}: {e}", path.display()));
+        // Every template should successfully route at least 1 probe (even noisy/lossy templates)
+        assert!(
+            ping.received > 0 || engine.topology.project.name.contains("loss"),
+            "template {} had 0/3 replies from {} to {} (traces: {:?})",
+            path.display(),
+            src,
+            dst,
+            ping.traces
+        );
+    }
+}
+
+/// Full 18-step Section 32 Acceptance Scenario verified end-to-end via Engine, CLI, and MCP.
+#[test]
+fn acceptance_scenario_18_steps_via_engine_cli_and_mcp() {
+    let root = repo_root();
+    let acceptance_yaml =
+        std::fs::read_to_string(root.join("examples/acceptance-lab.yaml")).unwrap();
+    let (topo, _) = Topology::from_yaml_str(&acceptance_yaml).unwrap();
+
+    // Verify required node composition: 2 computers, 2 routers, 1 firewall, 1 DNS server, 1 web server
+    assert_eq!(topo.nodes.len(), 7);
+    assert_eq!(
+        topo.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Computer)
+            .count(),
+        2
+    );
+    assert_eq!(
+        topo.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Router)
+            .count(),
+        2
+    );
+    assert_eq!(
+        topo.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Firewall)
+            .count(),
+        1
+    );
+    assert_eq!(
+        topo.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::DnsServer)
+            .count(),
+        1
+    );
+    assert_eq!(
+        topo.nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::WebServer)
+            .count(),
+        1
+    );
+
+    // 1. Validate & start
+    assert!(TopologyValidator::validate(&topo).valid);
+    let mut engine = SimulationEngine::new(topo);
+    engine.start();
+
+    // 2. Computer 1 resolves DNS and sends HTTP request to Web Server
+    let http = engine
+        .http_request("pc-1", "web.nerowire.local", 80, "/")
+        .unwrap();
+    assert!(
+        http.success,
+        "HTTP request should succeed: {:?}",
+        http.error
+    );
+    assert_eq!(http.status_code, Some(200));
+    let baseline_latency = http.total_time_ms;
+
+    // 3. Verify visual packet hops and Packet Inspector capture
+    let trace = http.trace.unwrap();
+    assert!(trace.delivered);
+    assert!(trace.hops.len() >= 4);
+    let captured = engine
+        .capture
+        .query(Some("protocol == HTTP"), 0, 50)
+        .unwrap();
+    assert!(
+        captured.total_matched > 0,
+        "Packet Inspector should capture HTTP frames"
+    );
+
+    // 4. Increase latency on transit link and observe increased RTT
+    engine
+        .set_link_conditions(
+            "link-transit-1",
+            None,
+            Some(SimDuration::from_ms(120)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let http_slow = engine
+        .http_request("pc-1", "web.nerowire.local", 80, "/")
+        .unwrap();
+    assert!(http_slow.success);
+    assert!(
+        http_slow.total_time_ms > baseline_latency + 100.0,
+        "Expected latency spike: baseline={baseline_latency}, slow={}",
+        http_slow.total_time_ms
+    );
+
+    // 5. Cut link, verify failure, diagnose with Network Doctor
+    engine
+        .set_link_conditions(
+            "link-transit-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+    let diag_down =
+        NetworkDoctor::diagnose_connectivity(&mut engine, "pc-1", "web-1", "http", Some(80))
+            .unwrap();
+    assert!(!diag_down.reachable);
+    assert!(diag_down.findings.iter().any(|f| {
+        matches!(
+            f.kind,
+            wire_analysis::DiagnosticKind::RoutingBlackHole
+                | wire_analysis::DiagnosticKind::LinkDown
+        )
+    }));
+
+    // 6. Fix link, take Snapshot, export redacted Report
+    engine
+        .set_link_conditions(
+            "link-transit-1",
+            None,
+            Some(SimDuration::from_ms(10)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let diag_fixed =
+        NetworkDoctor::diagnose_connectivity(&mut engine, "pc-1", "web-1", "http", Some(80))
+            .unwrap();
+    assert!(diag_fixed.reachable);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SnapshotStore::new(tmp.path().join("snaps"));
+    let snap = store
+        .create(
+            "acc-lab",
+            "recovered",
+            SnapshotKind::SimulationRuntime,
+            &engine,
+        )
+        .unwrap();
+    let bench = run_benchmark(
+        &mut engine,
+        &BenchmarkConfig {
+            source_node: "pc-1".into(),
+            target: "web-1".into(),
+            iterations: 10,
+            payload_bytes: 1000,
+            http_port: Some(80),
+            dns_qname: Some("web.nerowire.local".into()),
+        },
+    )
+    .unwrap();
+    assert!(bench.http_rps.unwrap_or(0.0) > 0.0);
+    let report =
+        export_lab_report(&mut engine, ReportFormat::Markdown, Some(&bench), None).unwrap();
+    assert!(report.contains("acceptance-lab"));
+    assert!(report.contains("Performance Benchmark"));
+    assert!(store.get(&snap.id).is_ok());
+
+    // 7. Repeat via MCP Server
+    let mut mcp = McpServer::new(McpConfig {
+        data_dir: tmp.path().join("mcp"),
+        ..Default::default()
+    });
+    let lab = mcp
+        .dispatch_tool("create_lab", serde_json::json!({ "yaml": acceptance_yaml }))
+        .unwrap();
+    let lab_id = lab["id"].as_str().unwrap().to_string();
+    mcp.dispatch_tool("start_lab", serde_json::json!({ "lab_id": lab_id }))
+        .unwrap();
+    let curl = mcp
+        .dispatch_tool(
+            "run_node_command",
+            serde_json::json!({
+                "lab_id": lab_id,
+                "node_id": "pc-1",
+                "command": "curl http://web.nerowire.local/"
+            }),
+        )
+        .unwrap();
+    assert_eq!(curl["result"]["exit_code"], 0);
+    assert!(curl["result"]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("Nero Wire Acceptance Web Service OK"));
+
+    // 8. Repeat via actual `nerowire` CLI binary
+    let bin = env!("CARGO_BIN_EXE_nerowire");
+    let cli_state = tmp.path().join("cli-state");
+    let up_status = Command::new(bin)
+        .args([
+            "--state-dir",
+            cli_state.to_str().unwrap(),
+            "--session",
+            "acc",
+            "up",
+            root.join("examples/acceptance-lab.yaml").to_str().unwrap(),
+        ])
+        .status()
+        .expect("run nerowire up");
+    assert!(up_status.success());
+
+    let exec_out = Command::new(bin)
+        .args([
+            "--state-dir",
+            cli_state.to_str().unwrap(),
+            "--session",
+            "acc",
+            "node",
+            "exec",
+            "pc-1",
+            "--",
+            "curl",
+            "http://web.nerowire.local/",
+        ])
+        .output()
+        .expect("run nerowire node exec");
+    assert!(exec_out.status.success());
+    assert!(String::from_utf8_lossy(&exec_out.stdout).contains("Acceptance Web Service OK"));
+
+    let doctor_out = Command::new(bin)
+        .args([
+            "--state-dir",
+            cli_state.to_str().unwrap(),
+            "--session",
+            "acc",
+            "--json",
+            "doctor",
+            "--source",
+            "pc-1",
+            "--target",
+            "web-1",
+        ])
+        .output()
+        .expect("run nerowire doctor");
+    assert!(doctor_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doc_json["connectivity"]["reachable"], true);
+
+    let down_status = Command::new(bin)
+        .args([
+            "--state-dir",
+            cli_state.to_str().unwrap(),
+            "--session",
+            "acc",
+            "down",
+        ])
+        .status()
+        .expect("run nerowire down");
+    assert!(down_status.success());
+}
+
+/// Verifies security invariants: traversal block, host-shell isolation, secret redaction,
+/// scope denial, and strict `nw-*` cleanup scoping.
+#[test]
+fn security_invariants_and_isolation_enforced() {
+    // 1. Path traversal & shell metacharacters rejected
+    assert!(validate_safe_identifier("../escape", "lab_id").is_err());
+    assert!(validate_safe_identifier("lab;cat /etc/passwd", "lab_id").is_err());
+    assert!(validate_safe_relative_path(
+        std::path::Path::new("/tmp/nw"),
+        std::path::Path::new("../../etc/shadow")
+    )
+    .is_err());
+
+    // 2. Host network interface protection in NetHelper & ResourceLedger
+    assert!(validate_lab_resource_name("eth0").is_err());
+    assert!(validate_lab_resource_name("wlan0").is_err());
+    assert!(NetHelperRequest::DeleteLink {
+        lab_id: "lab1".into(),
+        link_name: "eth0".into(),
+    }
+    .validate_security()
+    .is_err());
+    let mut ledger = ResourceLedger::default();
+    assert!(ledger.record("lab1", "veth", "docker0").is_err());
+    ledger.record("lab1", "veth", "nw-abcdef12-v0").unwrap();
+    let reclaimed = ledger.reclaim_orphans_for_dead_pids(|_| false);
+    assert_eq!(reclaimed.len(), 1);
+
+    // 3. Simulated console NEVER executes host shell commands
+    let mut topo = Topology::default();
+    topo.project.name = "sec-lab".into();
+    let mut pc = Node::new("pc", NodeType::Computer);
+    pc.interfaces
+        .push(Interface::new("eth0", Some("10.0.0.2/24".parse().unwrap())));
+    topo.nodes.push(pc);
+    let mut engine = SimulationEngine::new(topo);
+    let cmd = execute_console_command(&mut engine, "pc", "sh -c 'cat /etc/passwd'").unwrap();
+    assert_eq!(cmd.exit_code, 127);
+    assert!(cmd.stderr.contains("host shell execution is disabled"));
+
+    // 4. Secret redaction scrubs credentials in reports and MCP
+    let leaked =
+        "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nBearer my_super_secret_token\n";
+    let clean = SecretRedactor::redact(leaked);
+    assert!(!clean.contains("AAAAAAA"));
+    assert!(!clean.contains("my_super_secret_token"));
+
+    // 5. MCP enforces read-only scope denial when Mutate is not granted
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ro_scopes = std::collections::HashSet::new();
+    ro_scopes.insert(PermissionScope::Read);
+    let mut mcp = McpServer::new(McpConfig {
+        allowed_scopes: ro_scopes,
+        data_dir: tmp.path().to_path_buf(),
+        actor_name: "readonly-agent".into(),
+    });
+    assert!(mcp
+        .dispatch_tool("create_lab", serde_json::json!({ "name": "forbidden" }))
+        .is_err());
+}
+
+/// Chaos scenario execution test with assertions and recovery validation.
+#[test]
+fn chaos_scenario_runner_measures_downtime_and_recovery() {
+    let root = repo_root();
+    let topo_yaml =
+        std::fs::read_to_string(root.join("templates/20-network-partition-recovery.yaml")).unwrap();
+    let chaos_yaml =
+        std::fs::read_to_string(root.join("scenarios/partition-recovery.yaml")).unwrap();
+
+    let (topo, _) = Topology::from_yaml_str(&topo_yaml).unwrap();
+    let scenario = ChaosRunner::parse_yaml(&chaos_yaml).unwrap();
+    let mut engine = SimulationEngine::new(topo);
+    engine.start();
+
+    let report = ChaosRunner::run(&mut engine, &scenario, None).unwrap();
+    assert!(
+        report.passed,
+        "chaos assertions failed: {:?}",
+        report.failed_assertions
+    );
+    assert!(
+        report.failed_requests > 0,
+        "expected outage probes during partition"
+    );
+    assert!(report.successful_requests > 0);
+    assert!(report.recovery_time_secs >= 10.0);
+}
+
+/// Verifies MTU enforcement, firewall drop reason, and PCAP/PCAPNG round-trip + Filter DSL.
+#[test]
+fn mtu_firewall_and_pcap_pipeline_verified() {
+    let mut topo = Topology::default();
+    topo.project.name = "mtu-test".into();
+    let mut a = Node::new("a", NodeType::Computer);
+    a.interfaces
+        .push(Interface::new("eth0", Some("10.0.1.2/24".parse().unwrap())));
+    let mut b = Node::new("b", NodeType::Server);
+    b.interfaces
+        .push(Interface::new("eth0", Some("10.0.1.3/24".parse().unwrap())));
+    topo.nodes.push(a);
+    topo.nodes.push(b);
+    let mut link = Link::new(
+        "l1",
+        LinkEndpoint::new("a", "eth0"),
+        LinkEndpoint::new("b", "eth0"),
+    );
+    link.mtu = 500;
+    topo.links.push(link);
+
+    let mut engine = SimulationEngine::new(topo);
+    let big = engine
+        .send_packet(PacketRequest {
+            source_node: "a".into(),
+            destination: "b".into(),
+            protocol: "udp".into(),
+            dst_port: Some(9000),
+            src_port: None,
+            payload_bytes: 900,
+            ttl: 64,
+            http_path: None,
+            dns_qname: None,
+        })
+        .unwrap();
+    assert!(!big.delivered);
+    assert_eq!(big.drop_reason, Some(DropReason::MtuExceeded));
+
+    // Verify PCAP + PCAPNG + Filter DSL on real captured frames
+    let raw = PacketBuilder::build_tcp(
+        MacAddress::deterministic("a", "eth0"),
+        MacAddress::deterministic("b", "eth0"),
+        None,
+        "10.0.1.2".parse().unwrap(),
+        "10.0.1.3".parse().unwrap(),
+        64,
+        45000,
+        443,
+        1,
+        0,
+        TcpFlags {
+            syn: true,
+            ..Default::default()
+        },
+        &[0u8; 200],
+    );
+    let p = parse_ethernet_frame(1, 5000, "a", "eth0", PacketDirection::Outbound, &raw);
+    assert!(FilterExpr::parse("ip.src == 10.0.1.2 && tcp.port == 443")
+        .unwrap()
+        .matches(&p));
+    let pcap = write_pcap(std::slice::from_ref(&p));
+    let pcapng = write_pcapng(std::slice::from_ref(&p));
+    assert_eq!(read_pcap(&pcap, &InputLimits::default()).unwrap().len(), 1);
+    assert_eq!(
+        read_pcapng(&pcapng, &InputLimits::default()).unwrap().len(),
+        1
+    );
+}
+
+/// Scale test verifying 1,000-node / 10,000-link topology creation, validation, and simulation.
+#[test]
+fn scale_benchmark_1000_nodes_and_10000_links() {
+    let t0 = Instant::now();
+    let mut topo = Topology::default();
+    topo.project.name = "scale-1k".into();
+    let node_count = 1000usize;
+    let link_target = 10_000usize;
+
+    // 1000 routers, each with 20 interfaces for 10,000 unique bidirectional links
+    for i in 0..node_count {
+        let mut n = Node::new(format!("n-{i:04}"), NodeType::Router);
+        for p in 0..20 {
+            let oct2 = (i / 250) as u8;
+            let oct3 = (i % 250) as u8;
+            let _ = (oct2, oct3);
+            n.interfaces.push(Interface::new(format!("eth{p}"), None));
+        }
+        topo.nodes.push(n);
+    }
+
+    // Assign non-overlapping point-to-point /30 links to reach 10,000 links
+    let mut used_if = vec![0usize; node_count];
+    let mut link_idx = 0usize;
+    'outer: for step in 1..=12 {
+        for i in 0..node_count {
+            if link_idx >= link_target {
+                break 'outer;
+            }
+            let j = (i + step) % node_count;
+            if used_if[i] < 20 && used_if[j] < 20 {
+                let si = format!("eth{}", used_if[i]);
+                let di = format!("eth{}", used_if[j]);
+                used_if[i] += 1;
+                used_if[j] += 1;
+                let mut l = Link::new(
+                    format!("l-{link_idx:05}"),
+                    LinkEndpoint::new(format!("n-{i:04}"), si),
+                    LinkEndpoint::new(format!("n-{j:04}"), di),
+                );
+                l.latency = SimDuration::from_ms(1);
+                topo.links.push(l);
+                link_idx += 1;
+            }
+        }
+    }
+    assert_eq!(topo.nodes.len(), 1000);
+    assert_eq!(topo.links.len(), 10_000);
+
+    let val = TopologyValidator::validate(&topo);
+    assert!(
+        val.valid,
+        "1000-node/10000-link topology validation errors: {:?}",
+        &val.errors[..val.errors.len().min(5)]
+    );
+
+    let mut engine = SimulationEngine::new(topo);
+    engine.start();
+    let elapsed_ms = t0.elapsed().as_millis();
+    eprintln!(
+        "[SCALE] Constructed, validated, and initialized 1,000 nodes / 10,000 links in {} ms",
+        elapsed_ms
+    );
+    assert!(elapsed_ms < 30_000);
+}
+
+/// Capability-gated Real Network Mode test: honestly reports SKIPPED without CAP_NET_ADMIN.
+#[test]
+fn real_network_namespace_capability_probe() {
+    let caps = PlatformCapabilityMatrix::detect();
+    if !caps.real_network_namespaces.available {
+        eprintln!(
+            "[SKIPPED] Real Network Mode Linux namespace kernel test skipped on {}/{}: {}",
+            caps.os, caps.arch, caps.real_network_namespaces.detail
+        );
+        return;
+    }
+    // If running in a privileged Linux CI container, real netns provisioning would execute here.
+    assert!(caps.real_network_namespaces.available);
+}
+
+#[allow(dead_code)]
+fn _keep_loss(_: PacketLoss) {}

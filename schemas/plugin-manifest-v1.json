@@ -1,0 +1,136 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "PluginCapability": {
+      "description": "Extension point categories a Nero Wire plugin may provide.",
+      "enum": [
+        "node_type",
+        "protocol_analyzer",
+        "simulation_model",
+        "benchmark_type",
+        "network_diagnostic",
+        "chaos_scenario",
+        "report_exporter",
+        "visualization"
+      ],
+      "type": "string"
+    },
+    "PluginPermission": {
+      "description": "Permissions declared by a plugin (deny-by-default; host FS & external network blocked by policy).",
+      "enum": [
+        "read_topology",
+        "read_packets",
+        "read_metrics",
+        "emit_diagnostics",
+        "export_reports",
+        "host_filesystem_read",
+        "external_network_access"
+      ],
+      "type": "string"
+    },
+    "PluginResourceLimits": {
+      "description": "Sandbox resource limits enforced on plugin execution.",
+      "properties": {
+        "max_execution_ms": {
+          "default": 250,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_memory_mb": {
+          "default": 64,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_wasm_fuel": {
+          "default": 10000000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PluginRuntimeKind": {
+      "description": "Execution runtime for a plugin.",
+      "enum": [
+        "wasm_sandbox",
+        "native_trusted"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Declarative plugin manifest (`plugin.json`).",
+  "properties": {
+    "capabilities": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/PluginCapability"
+      },
+      "type": "array"
+    },
+    "description": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "limits": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/PluginResourceLimits"
+        }
+      ],
+      "default": {
+        "max_execution_ms": 250,
+        "max_memory_mb": 64,
+        "max_wasm_fuel": 10000000
+      }
+    },
+    "min_engine_version": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "permissions": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/PluginPermission"
+      },
+      "type": "array"
+    },
+    "runtime": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/PluginRuntimeKind"
+        }
+      ],
+      "default": "wasm_sandbox"
+    },
+    "version": {
+      "type": "string"
+    },
+    "wasm_entrypoint": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "description",
+    "id",
+    "license",
+    "min_engine_version",
+    "name",
+    "version"
+  ],
+  "title": "PluginManifest",
+  "type": "object"
+}

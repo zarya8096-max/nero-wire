@@ -1,0 +1,1507 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AsymmetricProfile": {
+      "description": "Optional reverse-direction parameters for asymmetric links (e.g. ADSL, LTE, satellite).",
+      "properties": {
+        "reverse_bandwidth": {
+          "$ref": "#/definitions/Bandwidth"
+        },
+        "reverse_jitter": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SimDuration"
+            }
+          ],
+          "default": "0ms"
+        },
+        "reverse_latency": {
+          "$ref": "#/definitions/SimDuration"
+        },
+        "reverse_packet_loss": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            }
+          ],
+          "default": "0%"
+        }
+      },
+      "required": [
+        "reverse_bandwidth",
+        "reverse_latency"
+      ],
+      "type": "object"
+    },
+    "Bandwidth": {
+      "type": "string"
+    },
+    "CanvasPos": {
+      "description": "2D canvas coordinate for visual topology editors.",
+      "properties": {
+        "x": {
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "CidrAddr": {
+      "type": "string"
+    },
+    "FirewallAction": {
+      "description": "Firewall rule action.",
+      "enum": [
+        "allow",
+        "deny",
+        "reject",
+        "log"
+      ],
+      "type": "string"
+    },
+    "FirewallChain": {
+      "description": "Firewall chain direction.",
+      "enum": [
+        "inbound",
+        "outbound",
+        "forward"
+      ],
+      "type": "string"
+    },
+    "FirewallProtocol": {
+      "description": "Transport/application protocol filter for firewall rules.",
+      "enum": [
+        "any",
+        "tcp",
+        "udp",
+        "icmp",
+        "icmpv6",
+        "dns",
+        "http",
+        "https"
+      ],
+      "type": "string"
+    },
+    "FirewallRule": {
+      "description": "Firewall / network policy rule.",
+      "properties": {
+        "action": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FirewallAction"
+            }
+          ],
+          "default": "allow"
+        },
+        "chain": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FirewallChain"
+            }
+          ],
+          "default": "forward"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "dst_cidr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CidrAddr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dst_port": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PortSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "priority": {
+          "default": 100,
+          "format": "int32",
+          "type": "integer"
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FirewallProtocol"
+            }
+          ],
+          "default": "any"
+        },
+        "src_cidr": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CidrAddr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "src_port": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PortSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stateful": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "GlobalRoute": {
+      "description": "Top-level route binding in manifest (`routes:` section).",
+      "properties": {
+        "destination": {
+          "$ref": "#/definitions/CidrAddr"
+        },
+        "gateway": {
+          "default": null,
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interface": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metric": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "destination",
+        "node"
+      ],
+      "type": "object"
+    },
+    "Interface": {
+      "description": "Network interface attached to a node.",
+      "properties": {
+        "address": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CidrAddr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "ipv6_address": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CidrAddr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mac": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MacAddress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mtu": {
+          "default": 1500,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "switch_port": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SwitchPortMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "vlan_id": {
+          "default": null,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "LbAlgorithm": {
+      "description": "Load-balancing selection strategy.",
+      "enum": [
+        "round_robin",
+        "least_connections",
+        "ip_hash"
+      ],
+      "type": "string"
+    },
+    "Link": {
+      "description": "Point-to-point network link connecting two node interfaces with statistical impairment settings.",
+      "properties": {
+        "asymmetric": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AsymmetricProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "bandwidth": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Bandwidth"
+            }
+          ],
+          "default": "1gbps"
+        },
+        "burst_capacity_bytes": {
+          "default": null,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "jitter": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SimDuration"
+            }
+          ],
+          "default": "0ms"
+        },
+        "latency": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SimDuration"
+            }
+          ],
+          "default": "0ms"
+        },
+        "mtu": {
+          "default": 1500,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "packet_corruption": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            }
+          ],
+          "default": "0%"
+        },
+        "packet_duplication": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            }
+          ],
+          "default": "0%"
+        },
+        "packet_loss": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            }
+          ],
+          "default": "0%"
+        },
+        "packet_reordering": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            }
+          ],
+          "default": "0%"
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LinkProfilePreset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "queue_size": {
+          "default": 1024,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "schedule": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ScheduledLinkChange"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/definitions/LinkEndpoint"
+        },
+        "target": {
+          "$ref": "#/definitions/LinkEndpoint"
+        },
+        "up": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "target"
+      ],
+      "type": "object"
+    },
+    "LinkEndpoint": {
+      "type": "string"
+    },
+    "LinkProfilePreset": {
+      "description": "Realistic pre-defined link impairment profiles.",
+      "enum": [
+        "mobile4g",
+        "home_broadband",
+        "enterprise_lan",
+        "satellite_geo",
+        "intercontinental",
+        "unstable",
+        "congested"
+      ],
+      "type": "string"
+    },
+    "MacAddress": {
+      "type": "string"
+    },
+    "NatKind": {
+      "enum": [
+        "snat",
+        "dnat",
+        "masquerade",
+        "port_forward"
+      ],
+      "type": "string"
+    },
+    "NatRule": {
+      "description": "NAT / Port Forwarding rule.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/NatKind"
+        },
+        "match_dst_port": {
+          "default": null,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "out_interface": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_ip": {
+          "default": null,
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_port": {
+          "default": null,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "NetworkPolicy": {
+      "description": "Named group of firewall rules applicable to one or more nodes.",
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "rules": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/FirewallRule"
+          },
+          "type": "array"
+        },
+        "target_nodes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Node": {
+      "description": "A single network node within a topology.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "firewall_rules": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/FirewallRule"
+          },
+          "type": "array"
+        },
+        "group": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "interfaces": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Interface"
+          },
+          "type": "array"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "nat_rules": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/NatRule"
+          },
+          "type": "array"
+        },
+        "os_runtime": {
+          "default": "sim-linux",
+          "type": "string"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CanvasPos"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NodeResources"
+            }
+          ],
+          "default": {
+            "cpu_cores": 1.0,
+            "memory_mb": 256
+          }
+        },
+        "routes": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RouteEntry"
+          },
+          "type": "array"
+        },
+        "services": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ServiceSpec"
+          },
+          "type": "array"
+        },
+        "startup_config": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NodeType"
+            }
+          ],
+          "default": "computer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "NodeGroup": {
+      "description": "Logical visual/policy grouping of nodes.",
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "NodeResources": {
+      "description": "Resource limits for a node (enforced via cgroups v2 in Real Mode and accounted in Simulation Mode).",
+      "properties": {
+        "cpu_cores": {
+          "default": 1.0,
+          "format": "double",
+          "type": "number"
+        },
+        "memory_mb": {
+          "default": 256,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "NodeType": {
+      "description": "Supported device/node categories (all 17 required types).",
+      "enum": [
+        "computer",
+        "server",
+        "router",
+        "switch",
+        "layer3_switch",
+        "firewall",
+        "load_balancer",
+        "dns_server",
+        "dhcp_server",
+        "vpn_gateway",
+        "proxy_server",
+        "database_server",
+        "web_server",
+        "internet_simulator",
+        "iot_device",
+        "container",
+        "custom"
+      ],
+      "type": "string"
+    },
+    "PacketLoss": {
+      "type": "string"
+    },
+    "PortSpec": {
+      "anyOf": [
+        {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        {
+          "properties": {
+            "end": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "start": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "end",
+            "start"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Port match specification (single port or inclusive range)."
+    },
+    "ProjectMetadata": {
+      "description": "Top-level human metadata for a Nero Wire project.",
+      "properties": {
+        "author": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProxyKind": {
+      "description": "Proxy software kinds supported in lab testing.",
+      "enum": [
+        "socks5",
+        "http_proxy",
+        "shadowsocks",
+        "xray_core",
+        "sing_box"
+      ],
+      "type": "string"
+    },
+    "RouteEntry": {
+      "description": "Static route entry attached to a node.",
+      "properties": {
+        "destination": {
+          "$ref": "#/definitions/CidrAddr"
+        },
+        "gateway": {
+          "default": null,
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interface": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metric": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "destination"
+      ],
+      "type": "object"
+    },
+    "RuntimeConfig": {
+      "description": "Runtime execution settings stored inside a project manifest.",
+      "properties": {
+        "allow_external_internet": {
+          "default": false,
+          "description": "Deny-by-default external internet egress. Must be explicitly enabled.",
+          "type": "boolean"
+        },
+        "max_duration_secs": {
+          "default": null,
+          "description": "Maximum virtual simulation duration before automatic stop (optional safeguard).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeMode"
+            }
+          ],
+          "default": "simulation"
+        },
+        "seed": {
+          "default": 42,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "time_scale": {
+          "default": 1.0,
+          "description": "Time multiplier in simulation mode (`1.0` = real-time, `>1.0` = faster, `<1.0` = slower).",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "RuntimeMode": {
+      "description": "Execution engine mode for a lab.",
+      "oneOf": [
+        {
+          "description": "Deterministic discrete-event network simulation (no elevated privileges required).",
+          "enum": [
+            "simulation"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Isolated real Linux network namespaces / veth / bridges / tc / nftables.",
+          "enum": [
+            "real"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ScheduledLinkChange": {
+      "description": "Scheduled link condition change at a virtual timestamp.",
+      "properties": {
+        "at": {
+          "$ref": "#/definitions/SimDuration"
+        },
+        "bandwidth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Bandwidth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "jitter": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SimDuration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "latency": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SimDuration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "packet_loss": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PacketLoss"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "up": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at"
+      ],
+      "type": "object"
+    },
+    "ServiceSpec": {
+      "description": "Services hosted on a node (simulated natively in Simulation Mode or executed in Real Mode).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "dns"
+              ],
+              "type": "string"
+            },
+            "port": {
+              "default": 53,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "records": {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            },
+            "upstream": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "dns_server": {
+              "default": null,
+              "format": "ip",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gateway": {
+              "format": "ip",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "dhcp"
+              ],
+              "type": "string"
+            },
+            "lease_secs": {
+              "default": 3600,
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "pool_end": {
+              "format": "ip",
+              "type": "string"
+            },
+            "pool_start": {
+              "format": "ip",
+              "type": "string"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "gateway",
+            "kind",
+            "pool_end",
+            "pool_start"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "body": {
+              "default": "OK",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "http"
+              ],
+              "type": "string"
+            },
+            "port": {
+              "default": 80,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "response_delay_ms": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            },
+            "status_code": {
+              "default": 200,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "algorithm": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/LbAlgorithm"
+                }
+              ],
+              "default": "round_robin"
+            },
+            "backends": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "load_balancer"
+              ],
+              "type": "string"
+            },
+            "listen_port": {
+              "default": 80,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "vpn"
+              ],
+              "type": "string"
+            },
+            "listen_port": {
+              "default": 51820,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "overhead_bytes": {
+              "default": 60,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "peer_endpoint": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            },
+            "tunnel_subnet": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/CidrAddr"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "vpn_kind": {
+              "$ref": "#/definitions/VpnKind"
+            }
+          },
+          "required": [
+            "kind",
+            "vpn_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "proxy"
+              ],
+              "type": "string"
+            },
+            "listen_port": {
+              "default": 1080,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "proxy_kind": {
+              "$ref": "#/definitions/ProxyKind"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            },
+            "upstream": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "proxy_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "engine": {
+              "default": "postgres",
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "database"
+              ],
+              "type": "string"
+            },
+            "port": {
+              "default": 5432,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "command": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "custom"
+              ],
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "port": {
+              "default": null,
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "running": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SimDuration": {
+      "type": "string"
+    },
+    "SubnetDef": {
+      "description": "Named network subnet definition.",
+      "properties": {
+        "cidr": {
+          "$ref": "#/definitions/CidrAddr"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "gateway": {
+          "default": null,
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "vlan_id": {
+          "default": null,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cidr",
+        "id"
+      ],
+      "type": "object"
+    },
+    "SwitchPortMode": {
+      "description": "Switch port VLAN behavior.",
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "enum": [
+                "access"
+              ],
+              "type": "string"
+            },
+            "vlan": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mode",
+            "vlan"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allowed_vlans": {
+              "items": {
+                "format": "uint16",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "enum": [
+                "trunk"
+              ],
+              "type": "string"
+            },
+            "native_vlan": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "allowed_vlans",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "VlanDef": {
+      "description": "IEEE 802.1Q VLAN definition.",
+      "properties": {
+        "id": {
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "subnet": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CidrAddr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "VpnKind": {
+      "description": "VPN tunnel software kinds supported in lab testing.",
+      "enum": [
+        "wireguard",
+        "openvpn",
+        "ipsec"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Root Nero Wire network project topology manifest (`version: \"1\"`).",
+  "properties": {
+    "groups": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/NodeGroup"
+      },
+      "type": "array"
+    },
+    "links": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/Link"
+      },
+      "type": "array"
+    },
+    "nodes": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/Node"
+      },
+      "type": "array"
+    },
+    "policies": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/NetworkPolicy"
+      },
+      "type": "array"
+    },
+    "project": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ProjectMetadata"
+        }
+      ],
+      "default": {
+        "author": null,
+        "description": "",
+        "labels": {},
+        "name": "unnamed-lab",
+        "tags": []
+      }
+    },
+    "routes": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/GlobalRoute"
+      },
+      "type": "array"
+    },
+    "runtime": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RuntimeConfig"
+        }
+      ],
+      "default": {
+        "allow_external_internet": false,
+        "max_duration_secs": null,
+        "mode": "simulation",
+        "seed": 42,
+        "time_scale": 1.0
+      }
+    },
+    "subnets": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/SubnetDef"
+      },
+      "type": "array"
+    },
+    "version": {
+      "default": "1",
+      "type": "string"
+    },
+    "vlans": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/VlanDef"
+      },
+      "type": "array"
+    }
+  },
+  "title": "Topology",
+  "type": "object"
+}

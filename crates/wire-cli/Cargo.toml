@@ -1,0 +1,36 @@
+[package]
+name = "wire-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Official nerowire command-line interface, API server launcher, and MCP stdio server"
+
+[[bin]]
+name = "nerowire"
+path = "src/main.rs"
+
+[dependencies]
+wire-core.workspace = true
+wire-topology.workspace = true
+wire-packet.workspace = true
+wire-simulator.workspace = true
+wire-runtime.workspace = true
+wire-analysis.workspace = true
+wire-storage.workspace = true
+wire-plugins.workspace = true
+wire-api.workspace = true
+wire-mcp.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
