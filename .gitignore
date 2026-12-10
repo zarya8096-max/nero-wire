@@ -14,8 +14,11 @@ sdk/python/*.egg-info/
 
 # Local runtime state & captures
 .nerowire/
+dist/
 *.pcap
 *.pcapng
+*.deb
+*.tar.gz
 
 # OS & editor files
 .DS_Store

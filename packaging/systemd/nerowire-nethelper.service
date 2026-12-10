@@ -1,0 +1,29 @@
+[Unit]
+Description=Nero Wire Scoped Privileged Network Isolation Helper (CAP_NET_ADMIN for nw-* labs)
+Documentation=https://github.com/zarya8096-max/nero-wire
+After=network.target
+
+[Service]
+Type=simple
+User=nerowire
+Group=nerowire
+RuntimeDirectory=nerowire
+RuntimeDirectoryMode=0750
+StateDirectory=nerowire
+ExecStartPre=/usr/local/bin/wire-nethelper --ledger /var/lib/nerowire/ledger.json --reconcile-orphans
+ExecStart=/usr/local/bin/wire-nethelper --socket /run/nerowire/nethelper.sock --ledger /var/lib/nerowire/ledger.json
+ExecStopPost=/usr/local/bin/wire-nethelper --ledger /var/lib/nerowire/ledger.json --reconcile-orphans
+Restart=on-failure
+RestartSec=2
+
+# Strictly scoped least privilege: CAP_NET_ADMIN only
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/nerowire /var/lib/nerowire
+
+[Install]
+WantedBy=multi-user.target

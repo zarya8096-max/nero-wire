@@ -1,0 +1,21 @@
+services:
+  nerowire:
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile
+    image: nerowire:0.2.0
+    container_name: nerowire-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7878:7878"
+    environment:
+      - NEROWIRE_API_TOKEN=${NEROWIRE_API_TOKEN:-change-me-in-production}
+      - NEROWIRE_LOG=info
+    command: ["--bind", "0.0.0.0:7878"]
+    volumes:
+      - nerowire-data:/var/lib/nerowire
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  nerowire-data:

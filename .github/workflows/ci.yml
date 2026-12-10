@@ -74,5 +74,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Probe netlink and real network helper unit tests
-        run: cargo test -p wire-runtime -- --nocapture
+      - name: Probe netlink, wire-nethelper, and Linux packaging scripts
+        run: |
+          cargo test -p wire-runtime -p wire-nethelper -- --nocapture
+          bash -n packaging/linux/install.sh packaging/linux/uninstall.sh packaging/linux/build-deb.sh packaging/linux/build-linux-tarball.sh
+          cargo build -p wire-cli -p wire-nethelper
+          ./target/debug/wire-nethelper --check
+          ./packaging/linux/build-linux-tarball.sh 0.2.0 x86_64 target/debug dist
+          ./packaging/linux/build-deb.sh 0.2.0 amd64 target/debug dist
+          dpkg-deb --info dist/nerowire_0.2.0_amd64.deb
+          rm -rf dist

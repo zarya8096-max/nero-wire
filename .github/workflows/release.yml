@@ -1,7 +1,12 @@
-name: Release Packaging
+name: Release Packaging (Linux, macOS, Windows)
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v)"
+        required: false
+        default: "0.2.0"
   push:
     tags:
       - "v*.*.*"
@@ -10,43 +15,125 @@ permissions:
   contents: write
 
 jobs:
-  build-binaries:
-    name: Build Release (${{ matrix.target }})
+  build-web:
+    name: Build Web UI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build apps/web
+        working-directory: apps/web
+        run: npm install && npm run typecheck && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+  build-linux:
+    name: Build Linux Server (${{ matrix.arch }})
+    needs: build-web
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - runner: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
             target: x86_64-unknown-linux-gnu
-            artifact: nerowire-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            deb_arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build nerowire & wire-nethelper release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p wire-cli -p wire-nethelper
+      - name: Package Linux tarball and .deb
+        env:
+          VER: ${{ inputs.version || '0.2.0' }}
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then VER="$TAG_VER"; fi
+          chmod +x packaging/linux/*.sh
+          ./packaging/linux/build-linux-tarball.sh "$VER" "${{ matrix.arch }}" "target/${{ matrix.target }}/release" dist
+          ./packaging/linux/build-deb.sh "$VER" "${{ matrix.deb_arch }}" "target/${{ matrix.target }}/release" dist
+          dpkg-deb --info dist/nerowire_${VER}_${{ matrix.deb_arch }}.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.sha256
+
+  build-desktop-targets:
+    name: Build CLI (${{ matrix.target }})
+    needs: build-web
+    strategy:
+      matrix:
+        include:
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: nerowire-macos-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: nerowire-windows-x86_64.exe
+            artifact: nerowire-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Build Web UI bundle
-        working-directory: apps/web
-        run: npm install && npm run build
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} -p wire-cli
-      - name: Verify tests before packaging
-        run: cargo test --workspace
-      - name: Compute SHA-256 checksums
+      - name: Package archive
         shell: bash
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/nerowire* dist/
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            cp "target/${{ matrix.target }}/release/nerowire.exe" dist/nerowire.exe
+            (cd dist && 7z a "${{ matrix.artifact }}.zip" nerowire.exe && rm -f nerowire.exe)
+          else
+            cp "target/${{ matrix.target }}/release/nerowire" dist/nerowire
+            chmod 0755 dist/nerowire
+            (cd dist && tar -czf "${{ matrix.artifact }}.tar.gz" nerowire && rm -f nerowire)
+          fi
+          (cd dist && sha256sum * > "${{ matrix.artifact }}.sha256")
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-desktop-targets]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          rm -f *.sha256
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

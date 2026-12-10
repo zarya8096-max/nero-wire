@@ -1,0 +1,34 @@
+[Unit]
+Description=Nero Wire Network Engineering API, MCP & Web Workbench Server
+Documentation=https://github.com/zarya8096-max/nero-wire
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nerowire
+Group=nerowire
+EnvironmentFile=-/etc/nerowire/server.env
+StateDirectory=nerowire
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/nerowire
+ExecStart=/usr/local/bin/nerowire \
+  --state-dir /var/lib/nerowire \
+  server \
+  --bind ${NEROWIRE_BIND:-127.0.0.1:7878} \
+  --web-dir /usr/local/share/nerowire/web \
+  --templates-dir /usr/local/share/nerowire/templates
+Restart=on-failure
+RestartSec=3
+
+# Hardening — server never runs as root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/nerowire
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
