@@ -1,0 +1,63 @@
+version: "1"
+project:
+  name: unstable-mobile-network
+  description: Unstable 4G mobile link with jitter, packet loss, reordering, and scheduled tunnel degradation.
+  tags: [mobile, unstable, impairment]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: mobile-handset
+    type: iot_device
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.110.1.2/24
+  - id: cell-tower
+    type: router
+    position: { x: 350, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.110.1.1/24
+      - name: eth1
+        address: 10.110.2.1/24
+  - id: api-backend
+    type: web_server
+    position: { x: 600, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.110.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Mobile API OK"
+links:
+  - id: l-radio
+    source: mobile-handset:eth0
+    target: cell-tower:eth0
+    profile: unstable
+    bandwidth: 20mbps
+    latency: 65ms
+    jitter: 35ms
+    packet_loss: 5%
+    packet_reordering: 2%
+    schedule:
+      - at: 20s
+        latency: 220ms
+        packet_loss: 15%
+      - at: 40s
+        latency: 55ms
+        packet_loss: 1%
+  - id: l-backhaul
+    source: cell-tower:eth1
+    target: api-backend:eth0
+    bandwidth: 1gbps
+    latency: 8ms
+routes:
+  - node: mobile-handset
+    destination: 0.0.0.0/0
+    gateway: 10.110.1.1
+  - node: api-backend
+    destination: 0.0.0.0/0
+    gateway: 10.110.2.1

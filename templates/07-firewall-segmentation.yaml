@@ -1,0 +1,75 @@
+version: "1"
+project:
+  name: firewall-policy-lab
+  description: Stateful firewall allowing HTTP/ICMP while blocking direct database port 5432 access from untrusted clients.
+  tags: [firewall, security, policy]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: untrusted-pc
+    type: computer
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.60.1.10/24
+  - id: perimeter-fw
+    type: firewall
+    position: { x: 340, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.60.1.1/24
+      - name: eth1
+        address: 10.60.2.1/24
+    firewall_rules:
+      - id: allow-http
+        chain: forward
+        action: allow
+        protocol: tcp
+        dst_port: 80
+        priority: 10
+        description: Permit web traffic
+      - id: deny-postgres
+        chain: forward
+        action: deny
+        protocol: tcp
+        dst_port: 5432
+        priority: 20
+        description: Block direct DB exposure
+      - id: allow-icmp
+        chain: forward
+        action: allow
+        protocol: icmp
+        priority: 30
+  - id: app-server
+    type: web_server
+    position: { x: 580, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.60.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Firewall Permitted HTTP"
+      - kind: database
+        port: 5432
+        engine: postgres
+links:
+  - id: l-ext
+    source: untrusted-pc:eth0
+    target: perimeter-fw:eth0
+    bandwidth: 100mbps
+    latency: 8ms
+  - id: l-int
+    source: perimeter-fw:eth1
+    target: app-server:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+routes:
+  - node: untrusted-pc
+    destination: 0.0.0.0/0
+    gateway: 10.60.1.1
+  - node: app-server
+    destination: 0.0.0.0/0
+    gateway: 10.60.2.1

@@ -1,0 +1,129 @@
+version: "1"
+project:
+  name: datacenter-leaf-spine
+  description: Two-tier Clos datacenter leaf-spine fabric with dual spines and equal-cost multipath routes.
+  tags: [datacenter, clos, ecmp]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: spine-1
+    type: router
+    position: { x: 320, y: 80 }
+    interfaces:
+      - name: eth0
+        address: 10.100.1.1/30
+      - name: eth1
+        address: 10.100.2.1/30
+  - id: spine-2
+    type: router
+    position: { x: 520, y: 80 }
+    interfaces:
+      - name: eth0
+        address: 10.100.3.1/30
+      - name: eth1
+        address: 10.100.4.1/30
+  - id: leaf-1
+    type: layer3_switch
+    position: { x: 240, y: 220 }
+    interfaces:
+      - name: eth0
+        address: 10.100.1.2/30
+      - name: eth1
+        address: 10.100.3.2/30
+      - name: eth2
+        address: 10.1.0.1/24
+  - id: leaf-2
+    type: layer3_switch
+    position: { x: 600, y: 220 }
+    interfaces:
+      - name: eth0
+        address: 10.100.2.2/30
+      - name: eth1
+        address: 10.100.4.2/30
+      - name: eth2
+        address: 10.2.0.1/24
+  - id: srv-rack1
+    type: server
+    position: { x: 240, y: 340 }
+    interfaces:
+      - name: eth0
+        address: 10.1.0.10/24
+  - id: srv-rack2
+    type: server
+    position: { x: 600, y: 340 }
+    interfaces:
+      - name: eth0
+        address: 10.2.0.10/24
+links:
+  - id: l-s1-l1
+    source: spine-1:eth0
+    target: leaf-1:eth0
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-s1-l2
+    source: spine-1:eth1
+    target: leaf-2:eth0
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-s2-l1
+    source: spine-2:eth0
+    target: leaf-1:eth1
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-s2-l2
+    source: spine-2:eth1
+    target: leaf-2:eth1
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-r1
+    source: leaf-1:eth2
+    target: srv-rack1:eth0
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-r2
+    source: leaf-2:eth2
+    target: srv-rack2:eth0
+    bandwidth: 10gbps
+    latency: 1ms
+routes:
+  - node: srv-rack1
+    destination: 0.0.0.0/0
+    gateway: 10.1.0.1
+  - node: srv-rack2
+    destination: 0.0.0.0/0
+    gateway: 10.2.0.1
+  - node: leaf-1
+    destination: 10.2.0.0/24
+    gateway: 10.100.1.1
+    metric: 10
+  - node: leaf-1
+    destination: 10.2.0.0/24
+    gateway: 10.100.3.1
+    metric: 10
+  - node: leaf-1
+    destination: 10.100.2.0/30
+    gateway: 10.100.1.1
+  - node: leaf-2
+    destination: 10.1.0.0/24
+    gateway: 10.100.2.1
+    metric: 10
+  - node: leaf-2
+    destination: 10.1.0.0/24
+    gateway: 10.100.4.1
+    metric: 10
+  - node: leaf-2
+    destination: 10.100.1.0/30
+    gateway: 10.100.2.1
+  - node: spine-1
+    destination: 10.1.0.0/24
+    gateway: 10.100.1.2
+  - node: spine-1
+    destination: 10.2.0.0/24
+    gateway: 10.100.2.2
+  - node: spine-2
+    destination: 10.1.0.0/24
+    gateway: 10.100.3.2
+  - node: spine-2
+    destination: 10.2.0.0/24
+    gateway: 10.100.4.2

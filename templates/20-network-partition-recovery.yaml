@@ -1,0 +1,71 @@
+version: "1"
+project:
+  name: network-partition-recovery
+  description: Two-zone cluster separated by an inter-zone bridge link for testing split-brain partitions and recovery assertions.
+  tags: [partition, chaos, recovery]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: zone-a-app
+    type: server
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.200.1.10/24
+  - id: zone-a-gw
+    type: router
+    position: { x: 300, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.200.1.1/24
+      - name: eth1
+        address: 10.200.99.1/30
+  - id: zone-b-gw
+    type: router
+    position: { x: 520, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.200.99.2/30
+      - name: eth1
+        address: 10.200.2.1/24
+  - id: zone-b-app
+    type: web_server
+    position: { x: 720, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.200.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Zone B Active"
+links:
+  - id: l-za
+    source: zone-a-app:eth0
+    target: zone-a-gw:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-interzone
+    source: zone-a-gw:eth1
+    target: zone-b-gw:eth0
+    bandwidth: 1gbps
+    latency: 12ms
+  - id: l-zb
+    source: zone-b-gw:eth1
+    target: zone-b-app:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+routes:
+  - node: zone-a-app
+    destination: 0.0.0.0/0
+    gateway: 10.200.1.1
+  - node: zone-a-gw
+    destination: 10.200.2.0/24
+    gateway: 10.200.99.2
+  - node: zone-b-gw
+    destination: 10.200.1.0/24
+    gateway: 10.200.99.1
+  - node: zone-b-app
+    destination: 0.0.0.0/0
+    gateway: 10.200.2.1

@@ -1,0 +1,138 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Nero Wire — Design. Connect. Simulate. Analyze." width="360" />
+</p>
+
+# Nero Wire
+
+**Design. Connect. Simulate. Analyze.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust Workspace](https://img.shields.io/badge/Rust-Workspace%2011%20Crates-orange.svg)](Cargo.toml)
+
+**Nero Wire** is an open-source, self-hosted network engineering, simulation, packet analysis, chaos engineering, and testing platform written in Rust.
+
+It lets network engineers, backend developers, security researchers, students, and MCP-enabled AI coding agents build, run, inspect, break, diagnose, and benchmark complex multi-node virtual networks locally — without purchasing physical switches/routers, without cloud lock-in, without paid LLM APIs, and without telemetry.
+
+---
+
+## Why Nero Wire?
+
+Traditional network testing workflows split across disconnected tools: one tool for topology diagrams, another for packet capture, custom shell scripts for `tc netem` chaos, and manual SSH sessions to diagnose failures. **Nero Wire** unifies these behind one versioned YAML/JSON manifest and two honest execution engines:
+
+1. **Simulation Mode (Zero Privileges, Cross-Platform)** — A deterministic discrete-event network simulator (`SimClock` + seeded `ChaCha8Rng`) running on Linux, macOS, Windows, and Android without `root`. Supports L2 VLAN switching with MAC learning & STP loop blocking, L3 IPv4/IPv6 longest-prefix routing with metrics/ECMP/failover, stateful firewalls & NAT, statistical link impairments, built-in DNS/DHCP/HTTP/LoadBalancer/VPN models, full binary frame generation, PCAP/PCAPNG capture, and bit-for-bit reproducible snapshots.
+2. **Real Network Mode (Linux Isolated Runtime)** — Designed around pure-Rust `NETLINK_ROUTE` encoding and a least-privilege Unix-socket helper (`wire-nethelper`) scoped strictly to `nw-*` lab namespaces, `veth` pairs, bridges, `tc netem`, `nftables`, and `cgroups v2` — never running the GUI, API, CLI, or MCP server as `root`.
+
+---
+
+## Implemented Capabilities
+
+| Subsystem | Status | Notes |
+|---|---|---|
+| **Core & Topology (`wire-core`, `wire-topology`)** | Implemented & Tested | Manifest `version: "1"` (YAML/JSON), JSON Schema, 17 node types, validator, firewall Policy Analyzer |
+| **Packet Inspector (`wire-packet`)** | Implemented & Tested | Binary decoders/encoders (Ethernet, VLAN, ARP, IPv4/v6, ICMP/v6, TCP, UDP, DNS, DHCP, HTTP, TLS/QUIC metadata), Filter DSL, PCAP & PCAPNG I/O, CSV/JSON export |
+| **Discrete-Event Simulator (`wire-simulator`)** | Implemented & Tested | Virtual clock, pause/step/speed, seeded reproducibility, statistical links, L2 switching, L3 routing, stateful firewall/NAT, DNS/DHCP/HTTP/LB services, isolated console |
+| **Native Runtime & VPN Harness (`wire-runtime`)** | Implemented (Kernel Ops Capability-Gated) | Pure-Rust `NETLINK_ROUTE` codec, `wire-nethelper` protocol, crash-safe `nw-*` ledger, Platform Capability Matrix, VPN/Proxy evaluator & comparator |
+| **Network Doctor, Benchmark & Chaos (`wire-analysis`)** | Implemented & Tested | Deterministic LLM-free root-cause diagnostics (`Definite` vs `Probable`), Min/Max/Mean/Median/StdDev/P50/P95/P99 benchmarks, YAML Chaos Runner + Emergency Stop, redacted reports |
+| **Snapshots & Plugins (`wire-storage`, `wire-plugins`)** | Implemented & Tested | Configuration vs Simulation Runtime snapshots, diff/restore, append-only audit logs, permission-checked plugin registry |
+| **REST API + WebSocket/SSE (`wire-api`)** | Implemented & Tested | Axum `/api/v1/*`, OpenAPI 3.1, loopback default, optional Bearer auth, rate limiter, live WebSocket/SSE |
+| **MCP Server (`wire-mcp`)** | Implemented & Tested | JSON-RPC 2.0 `stdio` server with all 27 tools, scopes, audit logs, untrusted output framing |
+| **CLI (`nerowire`)** | Implemented & Tested | Full subcommand suite, persistent multi-session state, `--json`, shell completions |
+| **Web UI & Desktop (`apps/web`, `apps/desktop`)** | Web UI Built & Served / Tauri v2 Shell Ready | Dark/Light workbench, drag/drop canvas, zoom/pan, minimap, packet animation, overlays, terminal, Packet Inspector, Doctor, Chaos, Benchmark |
+| **SDKs (`sdk/python`, `sdk/typescript`)** | Implemented & Live-Tested | Zero-dependency Python (`nerowire`) and TypeScript (`@nerowire/sdk`) clients verified against live `nerowire server` |
+| **Lab Templates (`templates/`)** | 20 Validated Templates | All 20 templates validated and simulated automatically in CI |
+
+For honest boundaries and environment notes, see [KNOWN_ISSUES.md](KNOWN_ISSUES.md), [docs/PROTOCOL_MATRIX.md](docs/PROTOCOL_MATRIX.md), and [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md).
+
+---
+
+## Quick Start
+
+### 1. Build from Source
+
+```bash
+git clone https://github.com/zarya8096-max/nero-wire.git
+cd nero-wire
+
+# Build the nerowire CLI, REST/WebSocket server, and MCP server
+cargo build --release -p wire-cli
+
+# Optional: build the Web UI bundle served automatically by `nerowire server`
+cd apps/web && npm install && npm run build && cd ../..
+```
+
+### 2. Launch Your First Lab (CLI)
+
+```bash
+./target/release/nerowire init network.yaml
+./target/release/nerowire validate network.yaml
+./target/release/nerowire up network.yaml
+
+# Run isolated commands inside simulated nodes
+./target/release/nerowire node exec client -- ping -c 4 10.0.2.2
+./target/release/nerowire node exec client -- curl http://10.0.2.2/
+
+# Inspect captured packets with the Packet Filter DSL
+./target/release/nerowire capture query --filter "protocol == HTTP || protocol == ICMP"
+
+# Inject live link latency and diagnose connectivity
+./target/release/nerowire link set link-01 --latency 120ms --loss 2%
+./target/release/nerowire doctor --source client --target server
+
+# Benchmark, snapshot, export redacted report, and tear down
+./target/release/nerowire benchmark run --source client --target server
+./target/release/nerowire snapshot create --label after-test
+./target/release/nerowire report export --format markdown --output report.md
+./target/release/nerowire down
+```
+
+### 3. Open the Graphical Engineering Workbench
+
+```bash
+./target/release/nerowire server \
+  --bind 127.0.0.1:7878 \
+  --web-dir apps/web/dist \
+  --templates-dir templates
+```
+
+Then open **http://127.0.0.1:7878** in your browser (or build the native Tauri v2 desktop shell in `apps/desktop`).
+
+### 4. Connect AI Coding Agents via MCP
+
+Nero Wire ships a built-in **Model Context Protocol (MCP)** server with 27 tools (`create_lab`, `create_node`, `connect_nodes`, `set_link_conditions`, `run_node_command`, `query_packets`, `diagnose_connectivity`, `run_chaos_scenario`, `run_benchmark`, `create_snapshot`, `export_report`, and more):
+
+```json
+{
+  "mcpServers": {
+    "nero-wire": {
+      "command": "/path/to/nerowire",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for exact configuration guides for **Antigravity**, **Claude Code**, and **Codex**.
+
+---
+
+## Documentation Index
+
+- [Architecture Overview](ARCHITECTURE.md) & [ADRs](DECISIONS.md)
+- [Quick Start & Installation Guide](docs/QUICKSTART.md)
+- [User Manual & 20 Lab Templates](docs/USER_MANUAL.md)
+- [CLI Reference](docs/CLI_REFERENCE.md)
+- [REST API & Streaming Reference](docs/API_REFERENCE.md)
+- [MCP Integration Guide (Antigravity, Claude Code, Codex)](docs/MCP_INTEGRATION.md)
+- [Protocol Support Matrix](docs/PROTOCOL_MATRIX.md)
+- [Platform Capability Matrix](docs/PLATFORM_MATRIX.md)
+- [Plugin Development Guide](docs/PLUGIN_GUIDE.md)
+- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+- [Security Policy & Threat Model](SECURITY.md)
+- [Measured Benchmarks](BENCHMARKS.md) & [Test Report](TEST_REPORT.md)
+- [Roadmap](ROADMAP.md), [Progress](PROGRESS.md), [Known Issues](KNOWN_ISSUES.md)
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE). Third-party external network tools integrated in Real Network Mode (such as WireGuard, OpenVPN, Xray-core, or sing-box) remain strictly separate external binaries under their respective licenses.

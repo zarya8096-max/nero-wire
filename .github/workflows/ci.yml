@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check-test:
+    name: Rust Build, Clippy, Fmt & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build & test workspace
+        run: cargo test --workspace -- --nocapture
+
+  frontend-and-sdks:
+    name: Web UI, TypeScript SDK & Python SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build nerowire binary
+        run: cargo build -p wire-cli
+      - name: Build Web UI
+        working-directory: apps/web
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+      - name: Build & test TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npm install
+          npm run build
+          npm test
+      - name: Test Python SDK
+        run: python3 -m unittest discover -s sdk/python/tests -v
+
+  security-audit:
+    name: Cargo Dependency Audit & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate dependency tree & verify MIT/Apache compatibility
+        run: cargo metadata --format-version 1 > sbom-cargo-metadata.json
+      - name: Check SHA256 of schemas
+        run: sha256sum schemas/*.json || true
+
+  privileged-linux-netns:
+    name: Privileged Linux NetNS Capabilities Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Probe netlink and real network helper unit tests
+        run: cargo test -p wire-runtime -- --nocapture

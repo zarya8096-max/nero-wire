@@ -1,0 +1,11 @@
+Package: nerowire
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: Nero Wire Contributors <maintainers@nerowire.dev>
+Description: Open Source Network Engineering, Simulation & Testing Platform
+ Nero Wire provides a deterministic discrete-event network simulator,
+ isolated Linux namespace runtime helper, packet inspector, Network Doctor,
+ chaos engineering runner, REST/WebSocket API, MCP server, and engineering UI.
+Homepage: https://github.com/zarya8096-max/nero-wire

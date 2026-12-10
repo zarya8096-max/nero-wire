@@ -1,0 +1,52 @@
+version: "1"
+project:
+  name: ipv6-dualstack-lab
+  description: End-to-end IPv6 routing lab using ULA prefixes fd00:1::/64 and fd00:2::/64 with ICMPv6 and HTTP over IPv6.
+  tags: [ipv6, routing, dualstack]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: v6-client
+    type: computer
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        ipv6_address: fd00:1::10/64
+  - id: v6-router
+    type: router
+    position: { x: 360, y: 180 }
+    interfaces:
+      - name: eth0
+        ipv6_address: fd00:1::1/64
+      - name: eth1
+        ipv6_address: fd00:2::1/64
+  - id: v6-server
+    type: web_server
+    position: { x: 620, y: 180 }
+    interfaces:
+      - name: eth0
+        ipv6_address: fd00:2::10/64
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "IPv6 HTTP Service OK"
+links:
+  - id: l-v6-a
+    source: v6-client:eth0
+    target: v6-router:eth0
+    bandwidth: 1gbps
+    latency: 5ms
+  - id: l-v6-b
+    source: v6-router:eth1
+    target: v6-server:eth0
+    bandwidth: 1gbps
+    latency: 5ms
+routes:
+  - node: v6-client
+    destination: "::/0"
+    gateway: "fd00:1::1"
+  - node: v6-server
+    destination: "::/0"
+    gateway: "fd00:2::1"

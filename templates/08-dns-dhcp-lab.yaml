@@ -1,0 +1,96 @@
+version: "1"
+project:
+  name: dns-dhcp-lab
+  description: Core network services lab with authoritative DNS resolver, DHCP server, router, and internal web portal.
+  tags: [dns, dhcp, services]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: workstation
+    type: computer
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.70.1.10/24
+  - id: core-rtr
+    type: router
+    position: { x: 320, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.70.1.1/24
+      - name: eth1
+        address: 10.70.2.1/24
+      - name: eth2
+        address: 10.70.3.1/24
+      - name: eth3
+        address: 10.70.4.1/24
+  - id: dns-srv
+    type: dns_server
+    position: { x: 560, y: 80 }
+    interfaces:
+      - name: eth0
+        address: 10.70.2.53/24
+    services:
+      - kind: dns
+        port: 53
+        records:
+          portal.corp.local: ["10.70.4.10"]
+          dns.corp.local: ["10.70.2.53"]
+  - id: dhcp-srv
+    type: dhcp_server
+    position: { x: 560, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.70.3.67/24
+    services:
+      - kind: dhcp
+        pool_start: 10.70.1.100
+        pool_end: 10.70.1.200
+        gateway: 10.70.1.1
+        dns_server: 10.70.2.53
+  - id: portal-web
+    type: web_server
+    position: { x: 560, y: 280 }
+    interfaces:
+      - name: eth0
+        address: 10.70.4.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Welcome to portal.corp.local"
+links:
+  - id: l-ws
+    source: workstation:eth0
+    target: core-rtr:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+  - id: l-dns
+    source: core-rtr:eth1
+    target: dns-srv:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+  - id: l-dhcp
+    source: core-rtr:eth2
+    target: dhcp-srv:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+  - id: l-web
+    source: core-rtr:eth3
+    target: portal-web:eth0
+    bandwidth: 1gbps
+    latency: 3ms
+routes:
+  - node: workstation
+    destination: 0.0.0.0/0
+    gateway: 10.70.1.1
+  - node: dns-srv
+    destination: 0.0.0.0/0
+    gateway: 10.70.2.1
+  - node: dhcp-srv
+    destination: 0.0.0.0/0
+    gateway: 10.70.3.1
+  - node: portal-web
+    destination: 0.0.0.0/0
+    gateway: 10.70.4.1

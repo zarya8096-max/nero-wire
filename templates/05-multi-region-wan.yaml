@@ -1,0 +1,119 @@
+version: "1"
+project:
+  name: multi-region-wan
+  description: Simulated intercontinental WAN linking US-East, EU-Central, and AP-Tokyo datacenters.
+  tags: [wan, multi-region, latency]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: us-app
+    type: server
+    position: { x: 80, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.1.1.10/24
+  - id: us-gw
+    type: router
+    position: { x: 240, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.1.1.1/24
+      - name: eth1
+        address: 172.20.1.1/30
+  - id: eu-gw
+    type: router
+    position: { x: 440, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 172.20.1.2/30
+      - name: eth1
+        address: 172.20.2.1/30
+      - name: eth2
+        address: 10.2.1.1/24
+  - id: eu-app
+    type: web_server
+    position: { x: 440, y: 310 }
+    interfaces:
+      - name: eth0
+        address: 10.2.1.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "EU-Central Region"
+  - id: ap-gw
+    type: router
+    position: { x: 640, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 172.20.2.2/30
+      - name: eth1
+        address: 10.3.1.1/24
+  - id: ap-app
+    type: web_server
+    position: { x: 800, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.3.1.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "AP-Tokyo Region"
+links:
+  - id: l-us-lan
+    source: us-app:eth0
+    target: us-gw:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-us-eu
+    source: us-gw:eth1
+    target: eu-gw:eth0
+    bandwidth: 1gbps
+    latency: 78ms
+    jitter: 4ms
+  - id: l-eu-lan
+    source: eu-gw:eth2
+    target: eu-app:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-eu-ap
+    source: eu-gw:eth1
+    target: ap-gw:eth0
+    bandwidth: 1gbps
+    latency: 135ms
+    jitter: 8ms
+  - id: l-ap-lan
+    source: ap-gw:eth1
+    target: ap-app:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+routes:
+  - node: us-app
+    destination: 0.0.0.0/0
+    gateway: 10.1.1.1
+  - node: us-gw
+    destination: 10.2.1.0/24
+    gateway: 172.20.1.2
+  - node: us-gw
+    destination: 10.3.1.0/24
+    gateway: 172.20.1.2
+  - node: eu-gw
+    destination: 10.1.1.0/24
+    gateway: 172.20.1.1
+  - node: eu-gw
+    destination: 10.3.1.0/24
+    gateway: 172.20.2.2
+  - node: eu-app
+    destination: 0.0.0.0/0
+    gateway: 10.2.1.1
+  - node: ap-gw
+    destination: 10.1.1.0/24
+    gateway: 172.20.2.1
+  - node: ap-gw
+    destination: 10.2.1.0/24
+    gateway: 172.20.2.1
+  - node: ap-app
+    destination: 0.0.0.0/0
+    gateway: 10.3.1.1

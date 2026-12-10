@@ -1,0 +1,128 @@
+version: "1"
+project:
+  name: route-failover-lab
+  description: Active/Standby dual-transit routing lab verifying automatic failover when primary link fails.
+  tags: [failover, routing, resilience]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: branch-pc
+    type: computer
+    position: { x: 80, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.130.1.10/24
+  - id: edge-a
+    type: router
+    position: { x: 250, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.130.1.1/24
+      - name: eth1
+        address: 172.30.1.1/30
+      - name: eth2
+        address: 172.30.2.1/30
+  - id: isp-primary
+    type: router
+    position: { x: 450, y: 90 }
+    interfaces:
+      - name: eth0
+        address: 172.30.1.2/30
+      - name: eth1
+        address: 172.30.3.1/30
+  - id: isp-backup
+    type: router
+    position: { x: 450, y: 270 }
+    interfaces:
+      - name: eth0
+        address: 172.30.2.2/30
+      - name: eth1
+        address: 172.30.4.1/30
+  - id: edge-b
+    type: router
+    position: { x: 640, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 172.30.3.2/30
+      - name: eth1
+        address: 172.30.4.2/30
+      - name: eth2
+        address: 10.130.2.1/24
+  - id: dc-server
+    type: web_server
+    position: { x: 800, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.130.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Failover Target Healthy"
+links:
+  - id: l-branch
+    source: branch-pc:eth0
+    target: edge-a:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-pri-1
+    source: edge-a:eth1
+    target: isp-primary:eth0
+    bandwidth: 500mbps
+    latency: 8ms
+  - id: l-pri-2
+    source: isp-primary:eth1
+    target: edge-b:eth0
+    bandwidth: 500mbps
+    latency: 8ms
+  - id: l-bkp-1
+    source: edge-a:eth2
+    target: isp-backup:eth0
+    bandwidth: 100mbps
+    latency: 28ms
+  - id: l-bkp-2
+    source: isp-backup:eth1
+    target: edge-b:eth1
+    bandwidth: 100mbps
+    latency: 28ms
+  - id: l-dc
+    source: edge-b:eth2
+    target: dc-server:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+routes:
+  - node: branch-pc
+    destination: 0.0.0.0/0
+    gateway: 10.130.1.1
+  - node: edge-a
+    destination: 10.130.2.0/24
+    gateway: 172.30.1.2
+    metric: 10
+  - node: edge-a
+    destination: 10.130.2.0/24
+    gateway: 172.30.2.2
+    metric: 50
+  - node: isp-primary
+    destination: 10.130.2.0/24
+    gateway: 172.30.3.2
+  - node: isp-primary
+    destination: 10.130.1.0/24
+    gateway: 172.30.1.1
+  - node: isp-backup
+    destination: 10.130.2.0/24
+    gateway: 172.30.4.2
+  - node: isp-backup
+    destination: 10.130.1.0/24
+    gateway: 172.30.2.1
+  - node: edge-b
+    destination: 10.130.1.0/24
+    gateway: 172.30.3.1
+    metric: 10
+  - node: edge-b
+    destination: 10.130.1.0/24
+    gateway: 172.30.4.1
+    metric: 50
+  - node: dc-server
+    destination: 0.0.0.0/0
+    gateway: 10.130.2.1

@@ -1,0 +1,99 @@
+version: "1"
+project:
+  name: load-balancer-cluster
+  description: HTTP Load Balancer distributing traffic round-robin across three backend web servers.
+  tags: [load-balancer, http, ha]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: client
+    type: computer
+    position: { x: 100, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.50.1.10/24
+  - id: lb-01
+    type: load_balancer
+    position: { x: 320, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.50.1.1/24
+      - name: eth1
+        address: 10.50.2.1/24
+      - name: eth2
+        address: 10.50.3.1/24
+      - name: eth3
+        address: 10.50.4.1/24
+    services:
+      - kind: load_balancer
+        listen_port: 80
+        algorithm: round_robin
+        backends: [web-1, web-2, web-3]
+  - id: web-1
+    type: web_server
+    position: { x: 580, y: 90 }
+    interfaces:
+      - name: eth0
+        address: 10.50.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Served by web-1"
+  - id: web-2
+    type: web_server
+    position: { x: 580, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.50.3.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Served by web-2"
+  - id: web-3
+    type: web_server
+    position: { x: 580, y: 310 }
+    interfaces:
+      - name: eth0
+        address: 10.50.4.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Served by web-3"
+links:
+  - id: l-client-lb
+    source: client:eth0
+    target: lb-01:eth0
+    bandwidth: 1gbps
+    latency: 5ms
+  - id: l-lb-w1
+    source: lb-01:eth1
+    target: web-1:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+  - id: l-lb-w2
+    source: lb-01:eth2
+    target: web-2:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+  - id: l-lb-w3
+    source: lb-01:eth3
+    target: web-3:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+routes:
+  - node: client
+    destination: 0.0.0.0/0
+    gateway: 10.50.1.1
+  - node: web-1
+    destination: 0.0.0.0/0
+    gateway: 10.50.2.1
+  - node: web-2
+    destination: 0.0.0.0/0
+    gateway: 10.50.3.1
+  - node: web-3
+    destination: 0.0.0.0/0
+    gateway: 10.50.4.1

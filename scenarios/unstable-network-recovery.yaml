@@ -1,0 +1,29 @@
+scenario:
+  name: unstable-network-recovery
+  description: Injects latency spike, full link disconnect, reconnect, packet loss, and baseline restoration.
+  duration: 120s
+  probe_interval: 5s
+  events:
+    - at: 10s
+      action: set_latency
+      link: link-01
+      value: 200ms
+    - at: 30s
+      action: disconnect
+      link: link-01
+    - at: 45s
+      action: reconnect
+      link: link-01
+    - at: 60s
+      action: set_packet_loss
+      link: link-01
+      value: 5%
+    - at: 90s
+      action: restore
+      link: link-01
+  assertions:
+    - kind: must_recover_at_end
+    - kind: min_availability_percent
+      threshold: 70.0
+    - kind: max_downtime_secs
+      threshold: 25.0

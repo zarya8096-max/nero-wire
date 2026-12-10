@@ -1,0 +1,62 @@
+version: "1"
+project:
+  name: proxy-comparison-lab
+  description: Controlled proxy benchmarking laboratory comparing SOCKS5, HTTP Proxy, Shadowsocks, and Xray-core under identical link impairments.
+  tags: [proxy, socks5, benchmark]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: test-client
+    type: computer
+    position: { x: 100, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.90.1.2/24
+  - id: proxy-gw
+    type: proxy_server
+    position: { x: 360, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.90.1.1/24
+      - name: eth1
+        address: 10.90.2.1/24
+    services:
+      - kind: proxy
+        proxy_kind: socks5
+        listen_port: 1080
+      - kind: proxy
+        proxy_kind: http_proxy
+        listen_port: 8080
+  - id: target-origin
+    type: web_server
+    position: { x: 640, y: 200 }
+    interfaces:
+      - name: eth0
+        address: 10.90.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Origin Benchmark Payload"
+links:
+  - id: l-client-proxy
+    source: test-client:eth0
+    target: proxy-gw:eth0
+    bandwidth: 50mbps
+    latency: 35ms
+    jitter: 8ms
+    packet_loss: 0.5%
+  - id: l-proxy-origin
+    source: proxy-gw:eth1
+    target: target-origin:eth0
+    bandwidth: 200mbps
+    latency: 25ms
+    jitter: 3ms
+routes:
+  - node: test-client
+    destination: 0.0.0.0/0
+    gateway: 10.90.1.1
+  - node: target-origin
+    destination: 0.0.0.0/0
+    gateway: 10.90.2.1

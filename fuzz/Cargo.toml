@@ -1,0 +1,20 @@
+[package]
+name = "nero-wire-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wire-core = { path = "../crates/wire-core" }
+wire-packet = { path = "../crates/wire-packet" }
+wire-topology = { path = "../crates/wire-topology" }
+
+[[bin]]
+name = "fuzz_packet_and_filter"
+path = "fuzz_targets/fuzz_packet_and_filter.rs"
+test = false
+doc = false

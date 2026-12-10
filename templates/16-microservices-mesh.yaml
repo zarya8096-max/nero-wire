@@ -1,0 +1,98 @@
+version: "1"
+project:
+  name: microservices-mesh
+  description: Microservices topology with ingress API gateway, auth, orders, payments containers, and database tier.
+  tags: [microservices, containers, http]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: client
+    type: computer
+    position: { x: 80, y: 190 }
+    interfaces:
+      - name: eth0
+        address: 10.160.1.10/24
+  - id: api-gw
+    type: load_balancer
+    position: { x: 260, y: 190 }
+    interfaces:
+      - name: eth0
+        address: 10.160.1.1/24
+      - name: eth1
+        address: 10.160.2.1/24
+      - name: eth2
+        address: 10.160.3.1/24
+      - name: eth3
+        address: 10.160.4.1/24
+    services:
+      - kind: load_balancer
+        listen_port: 80
+        backends: [svc-auth, svc-orders, svc-payments]
+  - id: svc-auth
+    type: container
+    position: { x: 500, y: 80 }
+    interfaces:
+      - name: eth0
+        address: 10.160.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "auth-service ok"
+  - id: svc-orders
+    type: container
+    position: { x: 500, y: 190 }
+    interfaces:
+      - name: eth0
+        address: 10.160.3.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "orders-service ok"
+  - id: svc-payments
+    type: container
+    position: { x: 500, y: 300 }
+    interfaces:
+      - name: eth0
+        address: 10.160.4.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "payments-service ok"
+links:
+  - id: l-in
+    source: client:eth0
+    target: api-gw:eth0
+    bandwidth: 1gbps
+    latency: 4ms
+  - id: l-auth
+    source: api-gw:eth1
+    target: svc-auth:eth0
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-orders
+    source: api-gw:eth2
+    target: svc-orders:eth0
+    bandwidth: 10gbps
+    latency: 2ms
+  - id: l-pay
+    source: api-gw:eth3
+    target: svc-payments:eth0
+    bandwidth: 10gbps
+    latency: 2ms
+routes:
+  - node: client
+    destination: 0.0.0.0/0
+    gateway: 10.160.1.1
+  - node: svc-auth
+    destination: 0.0.0.0/0
+    gateway: 10.160.2.1
+  - node: svc-orders
+    destination: 0.0.0.0/0
+    gateway: 10.160.3.1
+  - node: svc-payments
+    destination: 0.0.0.0/0
+    gateway: 10.160.4.1

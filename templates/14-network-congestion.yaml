@@ -1,0 +1,70 @@
+version: "1"
+project:
+  name: network-congestion-lab
+  description: Narrow bottleneck transit link with tight FIFO queue (32 packets) for congestion and latency spike testing.
+  tags: [congestion, qos, bottleneck]
+runtime:
+  mode: simulation
+  seed: 42
+nodes:
+  - id: sender
+    type: computer
+    position: { x: 100, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.140.1.2/24
+  - id: ingress-rtr
+    type: router
+    position: { x: 300, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.140.1.1/24
+      - name: eth1
+        address: 10.140.2.1/30
+  - id: egress-rtr
+    type: router
+    position: { x: 520, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.140.2.2/30
+      - name: eth1
+        address: 10.140.3.1/24
+  - id: receiver
+    type: server
+    position: { x: 720, y: 180 }
+    interfaces:
+      - name: eth0
+        address: 10.140.3.10/24
+links:
+  - id: l-fast-in
+    source: sender:eth0
+    target: ingress-rtr:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-bottleneck
+    source: ingress-rtr:eth1
+    target: egress-rtr:eth0
+    profile: congested
+    bandwidth: 5mbps
+    latency: 45ms
+    jitter: 20ms
+    packet_loss: 2.5%
+    queue_size: 32
+  - id: l-fast-out
+    source: egress-rtr:eth1
+    target: receiver:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+routes:
+  - node: sender
+    destination: 0.0.0.0/0
+    gateway: 10.140.1.1
+  - node: ingress-rtr
+    destination: 10.140.3.0/24
+    gateway: 10.140.2.2
+  - node: egress-rtr
+    destination: 10.140.1.0/24
+    gateway: 10.140.2.1
+  - node: receiver
+    destination: 0.0.0.0/0
+    gateway: 10.140.3.1

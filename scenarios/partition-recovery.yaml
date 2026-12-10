@@ -1,0 +1,21 @@
+scenario:
+  name: partition-recovery
+  description: Simulates inter-zone network partition on l-interzone followed by full service restoration.
+  duration: 60s
+  probe_source: zone-a-app
+  probe_target: zone-b-app
+  probe_interval: 5s
+  events:
+    - at: 15s
+      action: disconnect
+      link: l-interzone
+    - at: 30s
+      action: reconnect
+      link: l-interzone
+    - at: 45s
+      action: restore
+      link: l-interzone
+  assertions:
+    - kind: must_recover_at_end
+    - kind: max_recovery_time_secs
+      threshold: 20.0

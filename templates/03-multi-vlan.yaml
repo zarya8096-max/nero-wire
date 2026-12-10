@@ -1,0 +1,80 @@
+version: "1"
+project:
+  name: multi-vlan-lab
+  description: IEEE 802.1Q multi-VLAN switching lab with Access ports (VLAN 10 Engineering, VLAN 20 Finance) and L3 inter-VLAN routing.
+  tags: [vlan, switching, l2]
+runtime:
+  mode: simulation
+  seed: 42
+vlans:
+  - id: 10
+    name: engineering
+    subnet: 10.10.10.0/24
+  - id: 20
+    name: finance
+    subnet: 10.10.20.0/24
+nodes:
+  - id: eng-host
+    type: computer
+    position: { x: 100, y: 120 }
+    interfaces:
+      - name: eth0
+        address: 10.10.10.10/24
+        vlan_id: 10
+  - id: fin-host
+    type: computer
+    position: { x: 100, y: 260 }
+    interfaces:
+      - name: eth0
+        address: 10.10.20.10/24
+        vlan_id: 20
+  - id: access-sw
+    type: switch
+    position: { x: 320, y: 190 }
+    interfaces:
+      - name: eth0
+        switch_port: { mode: access, vlan: 10 }
+      - name: eth1
+        switch_port: { mode: access, vlan: 20 }
+      - name: eth2
+        switch_port: { mode: access, vlan: 10 }
+      - name: eth3
+        switch_port: { mode: access, vlan: 20 }
+  - id: core-l3
+    type: layer3_switch
+    position: { x: 560, y: 190 }
+    interfaces:
+      - name: vlan10
+        address: 10.10.10.1/24
+        vlan_id: 10
+      - name: vlan20
+        address: 10.10.20.1/24
+        vlan_id: 20
+links:
+  - id: l-eng
+    source: eng-host:eth0
+    target: access-sw:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-fin
+    source: fin-host:eth0
+    target: access-sw:eth1
+    bandwidth: 1gbps
+    latency: 1ms
+  - id: l-v10-up
+    source: access-sw:eth2
+    target: core-l3:vlan10
+    bandwidth: 10gbps
+    latency: 1ms
+  - id: l-v20-up
+    source: access-sw:eth3
+    target: core-l3:vlan20
+    bandwidth: 10gbps
+    latency: 1ms
+routes:
+  - node: eng-host
+    destination: 0.0.0.0/0
+    gateway: 10.10.10.1
+  - node: fin-host
+    destination: 0.0.0.0/0
+    gateway: 10.10.20.1

@@ -1,0 +1,17 @@
+{
+  "id": "example.mtu-guard",
+  "name": "Example MTU Guard Plugin",
+  "version": "0.1.0",
+  "min_engine_version": "0.1.0",
+  "license": "MIT",
+  "description": "Flags links whose MTU falls below 1420 bytes for VPN and tunnel fragmentation awareness.",
+  "runtime": "wasm_sandbox",
+  "wasm_entrypoint": "mtu_guard.wasm",
+  "capabilities": ["network_diagnostic"],
+  "permissions": ["read_topology", "emit_diagnostics"],
+  "limits": {
+    "max_memory_mb": 32,
+    "max_execution_ms": 100,
+    "max_wasm_fuel": 5000000
+  }
+}
