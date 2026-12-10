@@ -7,7 +7,7 @@
 **Design. Connect. Simulate. Analyze.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust Workspace](https://img.shields.io/badge/Rust-Workspace%2011%20Crates-orange.svg)](Cargo.toml)
+[![Rust Workspace](https://img.shields.io/badge/Rust-Workspace%2012%20Crates-orange.svg)](Cargo.toml)
 
 **Nero Wire** is an open-source, self-hosted network engineering, simulation, packet analysis, chaos engineering, and testing platform written in Rust.
 
@@ -31,11 +31,11 @@ Traditional network testing workflows split across disconnected tools: one tool 
 | **Core & Topology (`wire-core`, `wire-topology`)** | Implemented & Tested | Manifest `version: "1"` (YAML/JSON), JSON Schema, 17 node types, validator, firewall Policy Analyzer |
 | **Packet Inspector (`wire-packet`)** | Implemented & Tested | Binary decoders/encoders (Ethernet, VLAN, ARP, IPv4/v6, ICMP/v6, TCP, UDP, DNS, DHCP, HTTP, TLS/QUIC metadata), Filter DSL, PCAP & PCAPNG I/O, CSV/JSON export |
 | **Discrete-Event Simulator (`wire-simulator`)** | Implemented & Tested | Virtual clock, pause/step/speed, seeded reproducibility, statistical links, L2 switching, L3 routing, stateful firewall/NAT, DNS/DHCP/HTTP/LB services, isolated console |
-| **Native Runtime & VPN Harness (`wire-runtime`)** | Implemented (Kernel Ops Capability-Gated) | Pure-Rust `NETLINK_ROUTE` codec, `wire-nethelper` protocol, crash-safe `nw-*` ledger, Platform Capability Matrix, VPN/Proxy evaluator & comparator |
+| **Native Runtime & Linux Helper (`wire-runtime`, `wire-nethelper`)** | Implemented & Packaged | Pure-Rust `NETLINK_ROUTE` codec, standalone `wire-nethelper` daemon (`CAP_NET_ADMIN` scoped to `nw-*`), hardened `systemd` units, `.deb` & tarball Linux server installers |
 | **Network Doctor, Benchmark & Chaos (`wire-analysis`)** | Implemented & Tested | Deterministic LLM-free root-cause diagnostics (`Definite` vs `Probable`), Min/Max/Mean/Median/StdDev/P50/P95/P99 benchmarks, YAML Chaos Runner + Emergency Stop, redacted reports |
 | **Snapshots & Plugins (`wire-storage`, `wire-plugins`)** | Implemented & Tested | Configuration vs Simulation Runtime snapshots, diff/restore, append-only audit logs, permission-checked plugin registry |
 | **REST API + WebSocket/SSE (`wire-api`)** | Implemented & Tested | Axum `/api/v1/*`, OpenAPI 3.1, loopback default, optional Bearer auth, rate limiter, live WebSocket/SSE |
-| **MCP Server (`wire-mcp`)** | Implemented & Tested | JSON-RPC 2.0 `stdio` server with all 27 tools, scopes, audit logs, untrusted output framing |
+| **MCP Server (`wire-mcp`)** | Implemented & Tested | JSON-RPC 2.0 `stdio` (NDJSON + `Content-Length`) + live shared HTTP `/mcp` with **40 annotated tools**, atomic `batch_operations`, MCP Resources (`nerowire://`), and 5 engineering Prompts |
 | **CLI (`nerowire`)** | Implemented & Tested | Full subcommand suite, persistent multi-session state, `--json`, shell completions |
 | **Web UI & Desktop (`apps/web`, `apps/desktop`)** | Web UI Built & Served / Tauri v2 Shell Ready | Dark/Light workbench, drag/drop canvas, zoom/pan, minimap, packet animation, overlays, terminal, Packet Inspector, Doctor, Chaos, Benchmark |
 | **SDKs (`sdk/python`, `sdk/typescript`)** | Implemented & Live-Tested | Zero-dependency Python (`nerowire`) and TypeScript (`@nerowire/sdk`) clients verified against live `nerowire server` |
@@ -47,7 +47,17 @@ For honest boundaries and environment notes, see [KNOWN_ISSUES.md](KNOWN_ISSUES.
 
 ## Quick Start
 
-### 1. Build from Source
+### 1. Install on Linux Desktops & Servers (Ubuntu, Debian, Fedora, Arch, Alpine)
+
+```bash
+# One-line Linux installer (installs nerowire, wire-nethelper, Web UI, 20 templates & systemd units)
+curl -fsSL https://raw.githubusercontent.com/zarya8096-max/nero-wire/main/packaging/linux/install.sh | sudo bash
+sudo systemctl enable --now nerowire-server nerowire-nethelper
+```
+
+Or install via native `.deb` package (`amd64` / `arm64`) or Docker Compose — see [docs/LINUX_INSTALL.md](docs/LINUX_INSTALL.md).
+
+### 1b. Build from Source
 
 ```bash
 git clone https://github.com/zarya8096-max/nero-wire.git
@@ -119,6 +129,7 @@ See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for exact configuration g
 
 - [Architecture Overview](ARCHITECTURE.md) & [ADRs](DECISIONS.md)
 - [Quick Start & Installation Guide](docs/QUICKSTART.md)
+- [Linux Desktop & Server Installation Guide](docs/LINUX_INSTALL.md)
 - [User Manual & 20 Lab Templates](docs/USER_MANUAL.md)
 - [CLI Reference](docs/CLI_REFERENCE.md)
 - [REST API & Streaming Reference](docs/API_REFERENCE.md)

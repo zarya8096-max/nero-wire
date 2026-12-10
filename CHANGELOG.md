@@ -4,6 +4,20 @@ All notable changes to **Nero Wire** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+- **Redesigned Industrial Engineering Workbench (`apps/web`)**: Modularized into `DeviceGlyph`, `TopologyCanvas`, `RightPanels`, and `BottomDock`. Replaced raw JSON views with structured visual Network Doctor diagnosis & hop steppers, calibrated SVG Benchmark latency percentile charts, Chaos visual probe timelines, custom SVG hardware schematics for all 17 node types, rubber-band link wiring, inline interface/route/firewall editors, Wireshark-grade Packet Inspector, and live editable YAML manifest sync.
+- **Supercharged MCP Server (`wire-mcp`)**: Expanded from 27 to **40 annotated tools** including atomic `batch_operations` (with automatic rollback on validation failure), `launch_template`, `trace_packet`, `run_http_request`, `run_dns_lookup`, `evaluate_vpn_proxy`, `analyze_policies`, `diff_snapshots`, and `export_topology_yaml`; added live MCP **Resources** (`nerowire://...`), **5 Engineering Prompts**, auto-detected NDJSON & `Content-Length` stdio framing, and shared **Streamable HTTP `/mcp`** integrated directly into `wire-api` for real-time Web UI sync.
+- **Linux Server Distribution & `wire-nethelper`**: Added standalone `wire-nethelper` binary (`crates/wire-nethelper`) with Unix socket IPC, `nw-*` enforcement, and `--reconcile-orphans` crash cleanup; added hardened `systemd` unit files, universal Linux `install.sh` / `uninstall.sh`, `.deb` package builder (`build-deb.sh`), release tarball builder, `docker-compose.yml`, and multi-arch Linux (`x86_64` & `arm64`) GitHub Release packaging workflow.
+
+### Fixed
+- **RFC 6724 Multi-Homed Source IP Selection**: `SimulationEngine::send_packet` now selects the IP address of the actual routing-chosen egress interface on multi-homed routers/hosts instead of always picking `eth0`.
+- **Scheduled Link Events**: Due `Link.schedule` discrete events are now automatically drained before packet transmission.
+- **Packet Duplication Capture**: Duplicated packets are now recorded in `PacketCaptureBuffer` for Packet Inspector visibility.
+- **CLI Session Capture Counters**: Added `PacketCaptureBuffer::restore_state` so reloading CLI sessions preserves exact `total_captured` and backpressure counts without double-counting.
+- **Validator & API Hardening**: Added validation for inverted firewall port ranges (`start > end`), duplicate firewall rule IDs, and `queue_size == 0`; cleaned up per-lab benchmark/chaos maps on `DELETE /api/v1/labs/{id}`; added `DELETE` endpoints for node routes and firewall rules.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added
