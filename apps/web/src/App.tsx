@@ -1,41 +1,45 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
-  formatHexDump,
+  CaptureStats,
   LabInfo,
-  LinkSpec,
   NodeSpec,
   PacketTraceResult,
   ParsedPacket,
+  SimEventEntry,
   SimMetrics,
   TemplateSummary,
   TopologySpec,
 } from "./api";
+import { BottomDock, BottomTab } from "./components/BottomDock";
+import { DeviceGlyph } from "./components/DeviceGlyph";
+import { RightPanels, RightTab } from "./components/RightPanels";
+import { CanvasTool, OverlayMode, TopologyCanvas } from "./components/TopologyCanvas";
 
 const PALETTE_GROUPS = [
   {
     title: "Endpoints",
     items: [
-      { type: "computer", label: "Computer", code: "PC" },
+      { type: "computer", label: "Workstation", code: "PC" },
       { type: "server", label: "Server", code: "SRV" },
       { type: "web_server", label: "Web Server", code: "WEB" },
       { type: "database_server", label: "Database", code: "DB" },
-      { type: "iot_device", label: "IoT Device", code: "IOT" },
+      { type: "iot_device", label: "IoT Node", code: "IOT" },
       { type: "container", label: "Container", code: "CTR" },
     ],
   },
   {
-    title: "Routing & Switching",
+    title: "Switching & Routing",
     items: [
       { type: "router", label: "Router", code: "RTR" },
       { type: "switch", label: "L2 Switch", code: "SW" },
       { type: "layer3_switch", label: "L3 Switch", code: "L3S" },
       { type: "load_balancer", label: "Load Balancer", code: "LB" },
-      { type: "internet_simulator", label: "Internet Sim", code: "NET" },
+      { type: "internet_simulator", label: "Internet Sim", code: "WAN" },
     ],
   },
   {
-    title: "Security & Services",
+    title: "Security & Core Services",
     items: [
       { type: "firewall", label: "Firewall", code: "FW" },
       { type: "dns_server", label: "DNS Server", code: "DNS" },
@@ -47,39 +51,6 @@ const PALETTE_GROUPS = [
   },
 ];
 
-type OverlayMode = "none" | "health" | "bandwidth" | "latency" | "loss";
-type RightTab = "inspector" | "doctor" | "bench" | "chaos";
-type BottomTab = "terminal" | "packets" | "events";
-
-interface ContextMenuState {
-  x: number;
-  y: number;
-  kind: "node" | "link";
-  id: string;
-}
-
-const DEFAULT_CHAOS_YAML = `scenario:
-  name: link-impairment-recovery
-  duration: 30s
-  probe_interval: 5s
-  events:
-    - at: 5s
-      action: set_latency
-      link: link-01
-      value: 150ms
-    - at: 15s
-      action: disconnect
-      link: link-01
-    - at: 20s
-      action: reconnect
-      link: link-01
-    - at: 25s
-      action: restore
-      link: link-01
-  assertions:
-    - kind: must_recover_at_end
-`;
-
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [labs, setLabs] = useState<LabInfo[]>([]);
@@ -88,64 +59,42 @@ export function App() {
   const [labInfo, setLabInfo] = useState<LabInfo | null>(null);
   const [topology, setTopology] = useState<TopologySpec | null>(null);
   const [metrics, setMetrics] = useState<SimMetrics | null>(null);
-  const [validation, setValidation] = useState<{ valid: boolean; errors: Array<{ code: string; message: string }>; warnings: Array<{ code: string; message: string }> } | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>("Ready — select or launch a lab");
+  const [validation, setValidation] = useState<{
+    valid: boolean;
+    errors: Array<{ code: string; message: string }>;
+    warnings: Array<{ code: string; message: string }>;
+  } | null>(null);
+  const [statusMessage, setStatusMessage] = useState("Ready");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Canvas interaction state
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 40, y: 30 });
-  const [gridSnap, setGridSnap] = useState(true);
+  // Canvas & editor state
   const [overlay, setOverlay] = useState<OverlayMode>("latency");
+  const [tool, setTool] = useState<CanvasTool>("select");
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
   const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
   const [connectFromNode, setConnectFromNode] = useState<string | null>(null);
-  const [draggingNode, setDraggingNode] = useState<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const [panning, setPanning] = useState<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [clipboardNode, setClipboardNode] = useState<NodeSpec | null>(null);
   const [undoStack, setUndoStack] = useState<TopologySpec[]>([]);
   const [redoStack, setRedoStack] = useState<TopologySpec[]>([]);
 
-  // Packet animation state (strictly from real /trace results)
+  // Live trace animation
   const [activeTrace, setActiveTrace] = useState<PacketTraceResult | null>(null);
   const [animStep, setAnimStep] = useState<number>(-1);
 
-  // Panel tabs
+  // Panels
   const [rightTab, setRightTab] = useState<RightTab>("inspector");
   const [bottomTab, setBottomTab] = useState<BottomTab>("terminal");
+  const [termNodeId, setTermNodeId] = useState("");
+  const [diagSrc, setDiagSrc] = useState("");
+  const [diagDst, setDiagDst] = useState("");
 
-  // Terminal state
-  const [termNodeId, setTermNodeId] = useState<string>("");
-  const [termInput, setTermInput] = useState<string>("");
-  const [termHistory, setTermHistory] = useState<string[]>([]);
-  const [termHistIdx, setTermHistIdx] = useState<number>(-1);
-  const [termOutput, setTermOutput] = useState<string>("");
-
-  // Packet inspector state
-  const [packetFilter, setPacketFilter] = useState<string>("");
+  // Capture, events, snapshots
+  const [packetFilter, setPacketFilter] = useState("");
   const [packets, setPackets] = useState<ParsedPacket[]>([]);
-  const [selectedPacket, setSelectedPacket] = useState<ParsedPacket | null>(null);
-
-  // Events & latency history (strictly from real engine events)
-  const [events, setEvents] = useState<Array<{ seq: number; timestamp_us: number; category: string; message: string }>>([]);
-  const [latencySeries, setLatencySeries] = useState<Array<{ t: number; ms: number }>>([]);
-
-  // Doctor / Benchmark / Chaos state
-  const [diagSrc, setDiagSrc] = useState<string>("");
-  const [diagDst, setDiagDst] = useState<string>("");
-  const [diagProto, setDiagProto] = useState<string>("icmp");
-  const [diagPort, setDiagPort] = useState<string>("");
-  const [doctorResult, setDoctorResult] = useState<Record<string, unknown> | null>(null);
-  const [benchResult, setBenchResult] = useState<Record<string, unknown> | null>(null);
-  const [chaosYaml, setChaosYaml] = useState<string>(DEFAULT_CHAOS_YAML);
-  const [chaosResult, setChaosResult] = useState<Record<string, unknown> | null>(null);
-
-  // Live link edit draft
-  const [linkDraft, setLinkDraft] = useState<{ bandwidth: string; latency: string; jitter: string; packet_loss: string; mtu: number; up: boolean } | null>(null);
+  const [packetStats, setPacketStats] = useState<CaptureStats | null>(null);
+  const [events, setEvents] = useState<SimEventEntry[]>([]);
   const [snapshots, setSnapshots] = useState<Array<{ id: string; label: string; virtual_clock_us: number }>>([]);
-
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [latencySeries, setLatencySeries] = useState<Array<{ t: number; ms: number }>>([]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -164,35 +113,42 @@ export function App() {
     }
   }, [activeLabId]);
 
-  const refreshActiveLab = useCallback(async (labId: string) => {
-    try {
-      const [data, pktRes, evRes, snapRes] = await Promise.all([
-        api.getLab(labId),
-        api.queryPackets(labId, packetFilter),
-        api.events(labId),
-        api.listSnapshots(labId),
-      ]);
-      setLabInfo(data.info);
-      setTopology(data.topology);
-      setValidation(data.validation);
-      setMetrics(data.metrics);
-      setPackets(pktRes.packets);
-      setEvents(evRes.events);
-      setSnapshots(snapRes.snapshots);
-      if (!termNodeId && data.topology.nodes.length > 0) {
-        setTermNodeId(data.topology.nodes[0].id);
+  const refreshActiveLab = useCallback(
+    async (labId: string) => {
+      try {
+        const [data, pktRes, pStats, evRes, snapRes] = await Promise.all([
+          api.getLab(labId),
+          api.queryPackets(labId, packetFilter),
+          api.packetStats(labId),
+          api.events(labId),
+          api.listSnapshots(labId),
+        ]);
+        setLabInfo(data.info);
+        setTopology(data.topology);
+        setValidation(data.validation);
+        setMetrics(data.metrics);
+        setPackets(pktRes.packets);
+        setPacketStats(pStats);
+        setEvents(evRes.events);
+        setSnapshots(snapRes.snapshots);
+        if (data.topology.nodes.length > 0) {
+          if (!termNodeId || !data.topology.nodes.some((n) => n.id === termNodeId)) {
+            setTermNodeId(data.topology.nodes[0].id);
+          }
+          if (!diagSrc || !data.topology.nodes.some((n) => n.id === diagSrc)) {
+            setDiagSrc(data.topology.nodes[0].id);
+          }
+          if (!diagDst || !data.topology.nodes.some((n) => n.id === diagDst)) {
+            setDiagDst(data.topology.nodes[data.topology.nodes.length - 1].id);
+          }
+        }
+        setErrorMessage(null);
+      } catch (e) {
+        setErrorMessage(String(e));
       }
-      if (!diagSrc && data.topology.nodes.length > 0) {
-        setDiagSrc(data.topology.nodes[0].id);
-      }
-      if (!diagDst && data.topology.nodes.length > 1) {
-        setDiagDst(data.topology.nodes[data.topology.nodes.length - 1].id);
-      }
-      setErrorMessage(null);
-    } catch (e) {
-      setErrorMessage(String(e));
-    }
-  }, [packetFilter, termNodeId, diagSrc, diagDst]);
+    },
+    [packetFilter, termNodeId, diagSrc, diagDst]
+  );
 
   useEffect(() => {
     refreshLists();
@@ -202,31 +158,37 @@ export function App() {
     if (!activeLabId) return;
     refreshActiveLab(activeLabId);
 
-    // Connect live WebSocket stream to backend
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/labs/${encodeURIComponent(activeLabId)}/ws`);
     ws.onmessage = (msg) => {
       try {
         const parsed = JSON.parse(msg.data);
         if (parsed.event_type === "metrics_snapshot" && parsed.payload) {
-          setMetrics(parsed.payload as SimMetrics);
-          const links = (parsed.payload as SimMetrics).links ?? [];
-          const observed = links
+          const m = parsed.payload as SimMetrics;
+          setMetrics(m);
+          const observed = (m.links ?? [])
             .filter((l) => l.last_observed_latency_us > 0)
             .map((l) => l.last_observed_latency_us / 1000);
           if (observed.length > 0) {
             const avg = observed.reduce((a, b) => a + b, 0) / observed.length;
             setLatencySeries((prev) => [...prev.slice(-39), { t: Date.now(), ms: avg }]);
           }
+        } else if (
+          parsed.event_type === "mcp_mutation" ||
+          parsed.event_type === "topology_updated" ||
+          parsed.event_type === "link_updated" ||
+          parsed.event_type === "node_added" ||
+          parsed.event_type === "node_removed"
+        ) {
+          refreshActiveLab(activeLabId);
         }
       } catch {
-        // ignore non-json frames
+        // ignore malformed frames
       }
     };
     return () => ws.close();
   }, [activeLabId, refreshActiveLab]);
 
-  // Animate packet hops when activeTrace changes
   useEffect(() => {
     if (!activeTrace || activeTrace.hops.length === 0) return;
     setAnimStep(0);
@@ -235,17 +197,17 @@ export function App() {
       step += 1;
       if (step >= activeTrace.hops.length) {
         window.clearInterval(timer);
-        window.setTimeout(() => setAnimStep(-1), 900);
+        window.setTimeout(() => setAnimStep(-1), 950);
       } else {
         setAnimStep(step);
       }
-    }, 420);
+    }, 380);
     return () => window.clearInterval(timer);
   }, [activeTrace]);
 
-  const pushUndo = (current: TopologySpec | null) => {
-    if (!current) return;
-    setUndoStack((prev) => [...prev.slice(-19), structuredClone(current)]);
+  const pushUndo = (curr: TopologySpec | null) => {
+    if (!curr) return;
+    setUndoStack((prev) => [...prev.slice(-19), structuredClone(curr)]);
     setRedoStack([]);
   };
 
@@ -267,13 +229,19 @@ export function App() {
     refreshActiveLab(activeLabId);
   };
 
-  // Keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+C, Ctrl+V, Delete)
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT" || (e.target as HTMLElement)?.tagName === "TEXTAREA") {
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        setConnectFromNode(null);
+        setTool("select");
+      } else if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.metaKey) {
+        setTool("select");
+        setConnectFromNode(null);
+      } else if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey) {
+        setTool("connect");
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         handleUndo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
@@ -284,7 +252,7 @@ export function App() {
         if (found) setClipboardNode(found);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboardNode && activeLabId) {
         pushUndo(topology);
-        const copyId = `${clipboardNode.id}-copy-${Math.floor(Math.random() * 90 + 10)}`;
+        const copyId = `${clipboardNode.id}-${Math.floor(Math.random() * 90 + 10)}`;
         await api.addNode(activeLabId, {
           id: copyId,
           type: clipboardNode.type,
@@ -300,9 +268,7 @@ export function App() {
           refreshActiveLab(activeLabId);
         } else if (selectedNodes.length > 0) {
           pushUndo(topology);
-          for (const nid of selectedNodes) {
-            await api.deleteNode(activeLabId, nid);
-          }
+          for (const nid of selectedNodes) await api.deleteNode(activeLabId, nid);
           setSelectedNodes([]);
           refreshActiveLab(activeLabId);
         }
@@ -312,27 +278,13 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const nodeCoords = useMemo(() => {
-    const map = new Map<string, { x: number; y: number }>();
-    if (!topology) return map;
-    topology.nodes.forEach((n, idx) => {
-      if (n.position) {
-        map.set(n.id, { x: n.position.x, y: n.position.y });
-      } else {
-        const col = idx % 4;
-        const row = Math.floor(idx / 4);
-        map.set(n.id, { x: 140 + col * 210, y: 120 + row * 150 });
-      }
-    });
-    return map;
-  }, [topology]);
-
-  const handleLaunchTemplate = async (tplName: string) => {
-    if (!tplName) return;
+  const handleLaunchTemplate = async (name: string) => {
+    if (!name) return;
     try {
-      const info = await api.launchTemplate(tplName);
+      const info = await api.launchTemplate(name);
       setActiveLabId(info.id);
-      setStatusMessage(`Launched template '${tplName}' as lab ${info.id}`);
+      setActiveTrace(null);
+      setStatusMessage(`Launched template '${name}' (${info.id})`);
       await refreshLists();
       await refreshActiveLab(info.id);
     } catch (e) {
@@ -342,10 +294,14 @@ export function App() {
 
   const handleCreateBlankLab = async () => {
     try {
-      const name = `lab-${Math.floor(Math.random() * 900 + 100)}`;
-      const info = await api.createLab({ name, mode: "simulation", seed: 42 });
+      const info = await api.createLab({
+        name: `lab-${Math.floor(Math.random() * 900 + 100)}`,
+        mode: "simulation",
+        seed: 42,
+      });
       setActiveLabId(info.id);
-      setStatusMessage(`Created new lab '${info.name}' (${info.id})`);
+      setActiveTrace(null);
+      setStatusMessage(`Created lab '${info.name}' (${info.id})`);
       await refreshLists();
       await refreshActiveLab(info.id);
     } catch (e) {
@@ -359,13 +315,15 @@ export function App() {
     const seq = topology.nodes.length + 1;
     const prefix = nodeType.split("_")[0].slice(0, 4);
     const id = `${prefix}-${seq}`;
-    const snapX = gridSnap ? Math.round(x / 20) * 20 : Math.round(x);
-    const snapY = gridSnap ? Math.round(y / 20) * 20 : Math.round(y);
-    const ifaces = nodeType === "router" || nodeType === "firewall"
-      ? [{ name: "eth0", address: `10.0.${seq}.1/24` }, { name: "eth1", address: `10.0.${seq + 10}.1/24` }]
-      : [{ name: "eth0", address: `10.0.1.${10 + seq}/24` }];
+    const ifaces =
+      nodeType === "router" || nodeType === "firewall"
+        ? [
+            { name: "eth0", address: `10.0.${seq}.1/24` },
+            { name: "eth1", address: `10.0.${seq + 10}.1/24` },
+          ]
+        : [{ name: "eth0", address: `10.0.1.${10 + seq}/24` }];
     try {
-      await api.addNode(activeLabId, { id, type: nodeType, position: { x: snapX, y: snapY }, interfaces: ifaces });
+      await api.addNode(activeLabId, { id, type: nodeType, position: { x, y }, interfaces: ifaces });
       setSelectedNodes([id]);
       setSelectedLinkId(null);
       setStatusMessage(`Added ${nodeType} '${id}'`);
@@ -375,44 +333,27 @@ export function App() {
     }
   };
 
-  const handleAutoLayout = async () => {
-    if (!activeLabId || !topology) return;
-    pushUndo(topology);
-    const count = topology.nodes.length;
-    const radius = Math.max(160, count * 38);
-    const cx = 420;
-    const cy = 240;
-    const updated: TopologySpec = {
-      ...topology,
-      nodes: topology.nodes.map((n, i) => ({
-        ...n,
-        position: {
-          x: Math.round((cx + radius * Math.cos((2 * Math.PI * i) / Math.max(1, count))) / 20) * 20,
-          y: Math.round((cy + radius * Math.sin((2 * Math.PI * i) / Math.max(1, count))) / 20) * 20,
-        },
-      })),
-    };
-    await api.putTopology(activeLabId, updated);
-    refreshActiveLab(activeLabId);
-  };
-
   const handleConnectPair = async (srcId: string, dstId: string) => {
     if (!activeLabId || !topology || srcId === dstId) return;
     pushUndo(topology);
-    const srcNode = topology.nodes.find((n) => n.id === srcId);
-    const dstNode = topology.nodes.find((n) => n.id === dstId);
-    if (!srcNode || !dstNode) return;
+    const sNode = topology.nodes.find((n) => n.id === srcId);
+    const dNode = topology.nodes.find((n) => n.id === dstId);
+    if (!sNode || !dNode) return;
     const used = new Set(topology.links.flatMap((l) => [l.source, l.target]));
     const pickFree = (n: NodeSpec) => n.interfaces.find((i) => !used.has(`${n.id}:${i.name}`))?.name;
-    let sIf = pickFree(srcNode);
-    let dIf = pickFree(dstNode);
+    let sIf = pickFree(sNode);
+    let dIf = pickFree(dNode);
     if (!sIf) {
-      sIf = `eth${srcNode.interfaces.length}`;
-      await api.patchNode(activeLabId, srcNode.id, { interfaces: [...srcNode.interfaces, { name: sIf, mtu: 1500, enabled: true }] });
+      sIf = `eth${sNode.interfaces.length}`;
+      await api.patchNode(activeLabId, sNode.id, {
+        interfaces: [...sNode.interfaces, { name: sIf, mtu: 1500, enabled: true }],
+      });
     }
     if (!dIf) {
-      dIf = `eth${dstNode.interfaces.length}`;
-      await api.patchNode(activeLabId, dstNode.id, { interfaces: [...dstNode.interfaces, { name: dIf, mtu: 1500, enabled: true }] });
+      dIf = `eth${dNode.interfaces.length}`;
+      await api.patchNode(activeLabId, dNode.id, {
+        interfaces: [...dNode.interfaces, { name: dIf, mtu: 1500, enabled: true }],
+      });
     }
     const lid = `link-${String(topology.links.length + 1).padStart(2, "0")}`;
     await api.addLink(activeLabId, {
@@ -423,48 +364,31 @@ export function App() {
       latency: "10ms",
     });
     setConnectFromNode(null);
-    setStatusMessage(`Connected ${srcId}:${sIf} <-> ${dstId}:${dIf} (${lid})`);
+    setTool("select");
+    setStatusMessage(`Wired ${srcId}:${sIf} ⇄ ${dstId}:${dIf} (${lid})`);
     refreshActiveLab(activeLabId);
   };
 
-  const handleSendVisualTrace = async (src?: string, dst?: string) => {
+  const handleTrace = async (srcOverride?: string) => {
     if (!activeLabId || !topology) return;
-    const s = src || diagSrc || topology.nodes[0]?.id;
-    const d = dst || diagDst || topology.nodes[topology.nodes.length - 1]?.id;
+    const s = srcOverride || diagSrc || topology.nodes[0]?.id;
+    const d = diagDst || topology.nodes[topology.nodes.length - 1]?.id;
     if (!s || !d) return;
     try {
       const trace = await api.tracePacket(activeLabId, {
         source_node: s,
         destination: d,
-        protocol: diagProto || "icmp",
-        dst_port: diagPort ? Number(diagPort) : undefined,
+        protocol: "icmp",
       });
       setActiveTrace(trace);
       setStatusMessage(
         trace.delivered
-          ? `Packet delivered ${s} -> ${d} in ${(trace.total_latency_us / 1000).toFixed(2)}ms (${trace.hops.length} hops)`
-          : `Packet DROPPED at ${trace.drop_node}: ${trace.drop_detail}`
+          ? `Trace ${s} → ${d} delivered in ${(trace.total_latency_us / 1000).toFixed(2)}ms`
+          : `Trace dropped at ${trace.drop_node}: ${trace.drop_detail}`
       );
       refreshActiveLab(activeLabId);
     } catch (e) {
       setErrorMessage(String(e));
-    }
-  };
-
-  const handleRunTerminal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeLabId || !termNodeId || !termInput.trim()) return;
-    const cmd = termInput.trim();
-    setTermHistory((h) => [cmd, ...h.slice(0, 49)]);
-    setTermHistIdx(-1);
-    setTermInput("");
-    try {
-      const res = await api.execNode(activeLabId, termNodeId, cmd);
-      const block = `[sim:${termNodeId}]$ ${cmd}\n${res.stdout}${res.stderr}(exit ${res.exit_code})\n`;
-      setTermOutput((prev) => prev + block);
-      refreshActiveLab(activeLabId);
-    } catch (err) {
-      setTermOutput((prev) => prev + `[sim:${termNodeId}]$ ${cmd}\nERROR: ${String(err)}\n`);
     }
   };
 
@@ -478,44 +402,31 @@ export function App() {
     [selectedLinkId, topology]
   );
 
-  useEffect(() => {
-    if (selectedLinkObj) {
-      setLinkDraft({
-        bandwidth: selectedLinkObj.bandwidth,
-        latency: selectedLinkObj.latency,
-        jitter: selectedLinkObj.jitter,
-        packet_loss: selectedLinkObj.packet_loss,
-        mtu: selectedLinkObj.mtu,
-        up: selectedLinkObj.up,
-      });
-    } else {
-      setLinkDraft(null);
-    }
-  }, [selectedLinkObj]);
-
-  const activeHop = activeTrace && animStep >= 0 ? activeTrace.hops[animStep] : null;
-
   return (
-    <div className="workbench" onClick={() => setContextMenu(null)}>
-      {/* TOP TOOLBAR */}
+    <div className="workbench">
+      {/* TOP INSTRUMENT BAR */}
       <header className="topbar">
-        <div className="brand mono">
-          <svg width="24" height="24" viewBox="0 0 64 64">
-            <rect width="64" height="64" rx="12" fill="#0F172A" />
-            <path d="M16 48 V16 L48 48 V16" fill="none" stroke="#38BDF8" strokeWidth="5" />
-            <circle cx="16" cy="48" r="5" fill="#38BDF8" />
+        <div className="brand-mark mono">
+          <svg width="20" height="20" viewBox="0 0 64 64">
+            <rect width="64" height="64" rx="10" fill="#0F172A" />
+            <path d="M16 48 V16 L48 48 V16" fill="none" stroke="#22D3EE" strokeWidth="5.5" />
+            <circle cx="16" cy="48" r="5" fill="#22D3EE" />
             <circle cx="48" cy="16" r="5" fill="#F8FAFC" />
           </svg>
-          NERO WIRE
+          <span className="brand-title">NERO WIRE</span>
+          <span className="brand-ver">v0.2</span>
         </div>
 
         <select
-          className="inp"
+          className="inp mono"
           aria-label="Active lab"
           value={activeLabId ?? ""}
-          onChange={(e) => setActiveLabId(e.target.value || null)}
+          onChange={(e) => {
+            setActiveLabId(e.target.value || null);
+            setActiveTrace(null);
+          }}
         >
-          <option value="">-- Select Lab --</option>
+          <option value="">Select Lab...</option>
           {labs.map((l) => (
             <option key={l.id} value={l.id}>
               {l.name} ({l.id}) [{l.state}]
@@ -523,18 +434,18 @@ export function App() {
           ))}
         </select>
 
-        <button className="btn" onClick={handleCreateBlankLab}>+ New Lab</button>
+        <button className="btn" onClick={handleCreateBlankLab}>+ Lab</button>
 
         <select
           className="inp"
-          aria-label="Launch template"
+          aria-label="Templates"
           defaultValue=""
           onChange={(e) => {
             handleLaunchTemplate(e.target.value);
             e.target.value = "";
           }}
         >
-          <option value="">Load Template ({templates.length})...</option>
+          <option value="">Templates ({templates.length})...</option>
           {templates.map((t) => (
             <option key={t.name} value={t.name}>
               {t.name} ({t.nodes}N/{t.links}L)
@@ -544,57 +455,43 @@ export function App() {
 
         {activeLabId && (
           <>
-            <button className="btn ok" onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Start</button>
-            <button className="btn" onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Pause</button>
-            <button className="btn" onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Step</button>
-            <button className="btn danger" onClick={() => api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Stop</button>
+            <div className="divider-v" />
+            <div className="btn-group">
+              <button onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Start</button>
+              <button onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Pause</button>
+              <button onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Step</button>
+              <button onClick={() => api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Stop</button>
+            </div>
 
-            <button className="btn primary" onClick={() => handleSendVisualTrace()}>
-              Send Packet Trace
-            </button>
-
-            <select
-              className="inp"
-              aria-label="Overlay mode"
-              value={overlay}
-              onChange={(e) => setOverlay(e.target.value as OverlayMode)}
-            >
-              <option value="none">Overlay: None</option>
-              <option value="health">Overlay: Health</option>
-              <option value="bandwidth">Overlay: Bandwidth</option>
-              <option value="latency">Overlay: Latency</option>
-              <option value="loss">Overlay: Packet Loss</option>
-            </select>
-
-            <button className="btn" onClick={handleAutoLayout}>Auto Layout</button>
-            <button className="btn" onClick={handleUndo} disabled={undoStack.length === 0}>Undo</button>
-            <button className="btn" onClick={handleRedo} disabled={redoStack.length === 0}>Redo</button>
+            <button className="btn primary" onClick={() => handleTrace()}>Trace Packet</button>
 
             <button
               className="btn"
               onClick={async () => {
-                const snap = await api.createSnapshot(activeLabId, `ui-${new Date().toISOString().slice(11, 19)}`);
-                setStatusMessage(`Saved snapshot ${snap.id}`);
+                const snap = await api.createSnapshot(activeLabId, `snap-${new Date().toISOString().slice(11, 19)}`);
+                setStatusMessage(`Captured snapshot ${snap.id}`);
                 refreshActiveLab(activeLabId);
               }}
             >
               Snapshot
             </button>
-            <a className="btn" style={{ textDecoration: "none" }} href={api.reportUrl(activeLabId, "markdown")} target="_blank" rel="noreferrer">
-              Export Report
+
+            <a className="btn" href={api.reportUrl(activeLabId, "markdown")} target="_blank" rel="noreferrer">
+              Report
             </a>
           </>
         )}
 
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
           {labInfo && (
-            <span className={`badge ${labInfo.state === "running" ? "ok" : "warn"}`}>
-              {labInfo.mode.toUpperCase()} · {labInfo.state.toUpperCase()}
+            <span className={`pill ${labInfo.state === "running" ? "ok" : "warn"} mono`}>
+              <span className={`led ${labInfo.state === "running" ? "ok" : "warn"}`} />
+              {labInfo.mode.toUpperCase()} · SEED {labInfo.seed}
             </span>
           )}
           {validation && (
-            <span className={`badge ${validation.valid ? "ok" : "err"}`}>
-              {validation.valid ? "VALID" : `${validation.errors.length} ERRORS`}
+            <span className={`pill ${validation.valid ? "ok" : "err"} mono`}>
+              {validation.valid ? "VALID" : `${validation.errors.length} ERR`}
             </span>
           )}
           <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}>
@@ -603,786 +500,176 @@ export function App() {
         </div>
       </header>
 
-      {/* MAIN THREE-COLUMN WORKSPACE */}
+      {/* THREE-COLUMN ENGINEERING WORKSPACE */}
       <div className="main-area">
-        {/* LEFT EQUIPMENT PALETTE */}
+        {/* LEFT HARDWARE EQUIPMENT LIBRARY */}
         <aside className="sidebar-left">
-          <div style={{ fontWeight: 600, marginBottom: 6 }}>Equipment Library</div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 8 }}>
-            Drag onto canvas or click to insert into active lab.
+          <div className="sidebar-header">
+            <span>Equipment</span>
+            <span className="mono" style={{ fontSize: 10 }}>17 TYPES</span>
           </div>
-          {PALETTE_GROUPS.map((grp) => (
-            <div className="palette-group" key={grp.title}>
-              <div className="palette-title">{grp.title}</div>
-              {grp.items.map((item) => (
-                <div
-                  key={item.type}
-                  className="palette-item"
-                  draggable
-                  onDragStart={(e) => e.dataTransfer.setData("application/nerowire-node", item.type)}
-                  onClick={() => handleAddNodeAt(item.type, 180 + Math.random() * 320, 120 + Math.random() * 200)}
-                >
-                  <span>{item.label}</span>
-                  <span className="badge mono">{item.code}</span>
-                </div>
-              ))}
-            </div>
-          ))}
+          <div className="palette-scroll">
+            {PALETTE_GROUPS.map((grp) => (
+              <div key={grp.title}>
+                <div className="palette-group-hdr">{grp.title}</div>
+                {grp.items.map((item) => (
+                  <div
+                    key={item.type}
+                    className="palette-row"
+                    draggable
+                    onDragStart={(e) => e.dataTransfer.setData("application/nerowire-node", item.type)}
+                    onClick={() =>
+                      handleAddNodeAt(item.type, 160 + Math.round((Math.random() * 340) / 20) * 20, 100 + Math.round((Math.random() * 200) / 20) * 20)
+                    }
+                  >
+                    <DeviceGlyph type={item.type} size={16} />
+                    <span>{item.label}</span>
+                    <span className="palette-row-code mono">{item.code}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
         </aside>
 
-        {/* CENTER INTERACTIVE CANVAS */}
-        <main
-          className="canvas-wrap"
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault();
-            const ntype = e.dataTransfer.getData("application/nerowire-node");
-            if (!ntype || !svgRef.current) return;
-            const rect = svgRef.current.getBoundingClientRect();
-            const x = (e.clientX - rect.left - pan.x) / zoom;
-            const y = (e.clientY - rect.top - pan.y) / zoom;
-            handleAddNodeAt(ntype, x, y);
+        {/* CENTER SCHEMATIC CANVAS */}
+        <TopologyCanvas
+          topology={topology}
+          metrics={metrics}
+          templates={templates}
+          selectedNodes={selectedNodes}
+          selectedLinkId={selectedLinkId}
+          overlay={overlay}
+          tool={tool}
+          connectFromNode={connectFromNode}
+          activeTrace={activeTrace}
+          animStep={animStep}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          errorMessage={errorMessage}
+          onSelectNodes={(ids) => {
+            setSelectedNodes(ids);
+            if (ids.length === 1) setTermNodeId(ids[0]);
           }}
-        >
-          <div className="canvas-hud">
-            <button className="btn" onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.15).toFixed(2)))}>+</button>
-            <button className="btn" onClick={() => setZoom((z) => Math.max(0.35, +(z - 0.15).toFixed(2)))}>-</button>
-            <button className="btn" onClick={() => { setZoom(1); setPan({ x: 40, y: 30 }); }}>Reset View</button>
-            <button className="btn" onClick={() => setGridSnap((g) => !g)}>Grid Snap: {gridSnap ? "ON" : "OFF"}</button>
-            {connectFromNode && (
-              <span className="badge warn">
-                Connecting from {connectFromNode} — click target node
-                <button className="btn" style={{ marginLeft: 6 }} onClick={() => setConnectFromNode(null)}>Cancel</button>
-              </span>
-            )}
-            {errorMessage && <span className="badge err">{errorMessage}</span>}
-          </div>
+          onSelectLink={(id) => {
+            setSelectedLinkId(id);
+            if (id) setRightTab("inspector");
+          }}
+          onSetOverlay={setOverlay}
+          onSetTool={setTool}
+          onSetConnectFrom={setConnectFromNode}
+          onConnectPair={handleConnectPair}
+          onAddNodeAt={handleAddNodeAt}
+          onMoveNodeLocal={(nid, x, y) => {
+            if (!topology) return;
+            setTopology({
+              ...topology,
+              nodes: topology.nodes.map((n) => (n.id === nid ? { ...n, position: { x, y } } : n)),
+            });
+          }}
+          onMoveNodeCommit={async (nid, x, y) => {
+            if (!activeLabId) return;
+            await api.patchNode(activeLabId, nid, { position: { x, y } });
+          }}
+          onAutoLayout={async () => {
+            if (!activeLabId || !topology) return;
+            pushUndo(topology);
+            const nCount = topology.nodes.length;
+            const radius = Math.max(150, nCount * 36);
+            const updated: TopologySpec = {
+              ...topology,
+              nodes: topology.nodes.map((n, i) => ({
+                ...n,
+                position: {
+                  x: Math.round((420 + radius * Math.cos((2 * Math.PI * i) / Math.max(1, nCount))) / 20) * 20,
+                  y: Math.round((240 + radius * Math.sin((2 * Math.PI * i) / Math.max(1, nCount))) / 20) * 20,
+                },
+              })),
+            };
+            await api.putTopology(activeLabId, updated);
+            refreshActiveLab(activeLabId);
+          }}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onToggleNodePower={async (nid) => {
+            if (!activeLabId || !topology) return;
+            const n = topology.nodes.find((x) => x.id === nid);
+            if (!n) return;
+            await api.patchNode(activeLabId, nid, { enabled: !n.enabled });
+            refreshActiveLab(activeLabId);
+          }}
+          onDeleteNode={async (nid) => {
+            if (!activeLabId) return;
+            pushUndo(topology);
+            await api.deleteNode(activeLabId, nid);
+            setSelectedNodes([]);
+            refreshActiveLab(activeLabId);
+          }}
+          onToggleLinkUp={async (lid) => {
+            if (!activeLabId || !topology) return;
+            const l = topology.links.find((x) => x.id === lid);
+            if (!l) return;
+            await api.patchLink(activeLabId, lid, { up: !l.up });
+            refreshActiveLab(activeLabId);
+          }}
+          onDeleteLink={async (lid) => {
+            if (!activeLabId) return;
+            pushUndo(topology);
+            await api.deleteLink(activeLabId, lid);
+            setSelectedLinkId(null);
+            refreshActiveLab(activeLabId);
+          }}
+          onOpenTerminal={(nid) => {
+            setTermNodeId(nid);
+            setBottomTab("terminal");
+          }}
+          onTraceFromNode={(nid) => handleTrace(nid)}
+          onCreateBlankLab={handleCreateBlankLab}
+          onLaunchTemplate={handleLaunchTemplate}
+        />
 
-          {!topology ? (
-            <div style={{ display: "grid", placeItems: "center", height: "100%", padding: 32 }}>
-              <div className="empty-state" style={{ maxWidth: 460 }}>
-                <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 6 }}>No Active Lab Loaded</div>
-                <p style={{ margin: "0 0 12px" }}>
-                  Create a blank lab or launch one of the 20 verified engineering templates from the top toolbar.
-                  All topology state, metrics, packets, and diagnostics come directly from the Nero Wire Rust engine.
-                </p>
-                <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
-                  <button className="btn primary" onClick={handleCreateBlankLab}>Create New Lab</button>
-                  {templates.length > 0 && (
-                    <button className="btn" onClick={() => handleLaunchTemplate(templates[0].name)}>
-                      Launch {templates[0].name}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <svg
-              ref={svgRef}
-              width="100%"
-              height="100%"
-              onWheel={(e) => {
-                e.preventDefault();
-                const delta = e.deltaY < 0 ? 0.1 : -0.1;
-                setZoom((z) => Math.min(2.5, Math.max(0.35, +(z + delta).toFixed(2))));
-              }}
-              onMouseDown={(e) => {
-                if (e.target === svgRef.current) {
-                  setSelectedNodes([]);
-                  setSelectedLinkId(null);
-                  setPanning({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
-                }
-              }}
-              onMouseMove={(e) => {
-                if (panning) {
-                  setPan({ x: panning.origX + (e.clientX - panning.startX), y: panning.origY + (e.clientY - panning.startY) });
-                } else if (draggingNode && topology) {
-                  const dx = (e.clientX - draggingNode.startX) / zoom;
-                  const dy = (e.clientY - draggingNode.startY) / zoom;
-                  let nx = draggingNode.origX + dx;
-                  let ny = draggingNode.origY + dy;
-                  if (gridSnap) {
-                    nx = Math.round(nx / 20) * 20;
-                    ny = Math.round(ny / 20) * 20;
-                  }
-                  setTopology({
-                    ...topology,
-                    nodes: topology.nodes.map((n) => (n.id === draggingNode.id ? { ...n, position: { x: nx, y: ny } } : n)),
-                  });
-                }
-              }}
-              onMouseUp={async () => {
-                setPanning(null);
-                if (draggingNode && activeLabId && topology) {
-                  const moved = topology.nodes.find((n) => n.id === draggingNode.id);
-                  setDraggingNode(null);
-                  if (moved?.position) {
-                    await api.patchNode(activeLabId, moved.id, { position: moved.position });
-                  }
-                }
-              }}
-            >
-              <defs>
-                <pattern id="nw-grid" width="20" height="20" patternUnits="userSpaceOnUse">
-                  <circle cx="1" cy="1" r="1" fill="var(--grid-dot)" />
-                </pattern>
-              </defs>
-              <rect width="100%" height="100%" fill="url(#nw-grid)" pointerEvents="none" />
-
-              <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                {/* LINKS */}
-                {topology.links.map((link) => {
-                  const srcId = link.source.split(":")[0];
-                  const dstId = link.target.split(":")[0];
-                  const p1 = nodeCoords.get(srcId);
-                  const p2 = nodeCoords.get(dstId);
-                  if (!p1 || !p2) return null;
-                  const lm = metrics?.links.find((m) => m.link_id === link.id);
-                  const isSelected = selectedLinkId === link.id;
-                  const isActiveAnim = activeHop?.link_id === link.id;
-
-                  let stroke = !link.up ? "var(--err)" : isSelected ? "var(--accent)" : "#64748b";
-                  if (overlay === "health" && lm) {
-                    stroke = !lm.up ? "var(--err)" : lm.configured_loss_percent > 1 ? "var(--warn)" : "var(--ok)";
-                  } else if (overlay === "loss" && lm && lm.configured_loss_percent > 0) {
-                    stroke = "var(--warn)";
-                  }
-                  if (isActiveAnim) stroke = "#38bdf8";
-
-                  const mx = (p1.x + p2.x) / 2;
-                  const my = (p1.y + p2.y) / 2;
-                  let overlayLabel = "";
-                  if (overlay === "latency") overlayLabel = `${link.latency}`;
-                  else if (overlay === "bandwidth") overlayLabel = `${link.bandwidth}`;
-                  else if (overlay === "loss") overlayLabel = `loss ${link.packet_loss}`;
-                  else if (overlay === "health") overlayLabel = link.up ? "UP" : "DOWN";
-
-                  return (
-                    <g
-                      key={link.id}
-                      style={{ cursor: "pointer" }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedLinkId(link.id);
-                        setSelectedNodes([]);
-                        setRightTab("inspector");
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setSelectedLinkId(link.id);
-                        setContextMenu({ x: e.clientX, y: e.clientY, kind: "link", id: link.id });
-                      }}
-                    >
-                      <line
-                        x1={p1.x}
-                        y1={p1.y}
-                        x2={p2.x}
-                        y2={p2.y}
-                        stroke={stroke}
-                        strokeWidth={isSelected || isActiveAnim ? 3.5 : 2}
-                        strokeDasharray={link.up ? undefined : "6 5"}
-                      />
-                      {overlayLabel && (
-                        <g transform={`translate(${mx}, ${my})`}>
-                          <rect x="-36" y="-10" width="72" height="18" rx="3" fill="var(--bg-panel)" stroke="var(--border)" />
-                          <text x="0" y="3" textAnchor="middle" fontSize="10" fill="var(--text)" className="mono">
-                            {overlayLabel}
-                          </text>
-                        </g>
-                      )}
-                      {isActiveAnim && (
-                        <circle cx={mx} cy={my} r="7" fill="#38bdf8" stroke="#ffffff" strokeWidth="2" />
-                      )}
-                    </g>
-                  );
-                })}
-
-                {/* NODES */}
-                {topology.nodes.map((node) => {
-                  const pos = nodeCoords.get(node.id) ?? { x: 100, y: 100 };
-                  const isSel = selectedNodes.includes(node.id);
-                  const isDropNode = activeTrace && !activeTrace.delivered && activeTrace.drop_node === node.id && animStep >= 0;
-                  const isActiveHopNode = activeHop?.node_id === node.id;
-                  const primaryIp = node.interfaces[0]?.address ?? "";
-                  const borderColor = isDropNode
-                    ? "var(--err)"
-                    : isActiveHopNode
-                    ? "#38bdf8"
-                    : !node.enabled
-                    ? "var(--err)"
-                    : isSel
-                    ? "var(--accent)"
-                    : "var(--border-strong)";
-
-                  return (
-                    <g
-                      key={node.id}
-                      transform={`translate(${pos.x}, ${pos.y})`}
-                      style={{ cursor: "grab" }}
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                        if (connectFromNode) {
-                          handleConnectPair(connectFromNode, node.id);
-                          return;
-                        }
-                        if (e.shiftKey) {
-                          setSelectedNodes((prev) => (prev.includes(node.id) ? prev : [...prev, node.id]));
-                        } else {
-                          setSelectedNodes([node.id]);
-                        }
-                        setSelectedLinkId(null);
-                        setTermNodeId(node.id);
-                        setDraggingNode({ id: node.id, startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y });
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setSelectedNodes([node.id]);
-                        setContextMenu({ x: e.clientX, y: e.clientY, kind: "node", id: node.id });
-                      }}
-                    >
-                      <rect
-                        x="-58"
-                        y="-26"
-                        width="116"
-                        height="52"
-                        rx="6"
-                        fill="var(--bg-panel)"
-                        stroke={borderColor}
-                        strokeWidth={isSel || isActiveHopNode || isDropNode ? 2.5 : 1.5}
-                      />
-                      <circle cx="-46" cy="-14" r="4" fill={node.enabled ? "var(--ok)" : "var(--err)"} />
-                      <text x="4" y="-8" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--text)" className="mono">
-                        {node.id}
-                      </text>
-                      <text x="0" y="6" textAnchor="middle" fontSize="9.5" fill="var(--text-muted)">
-                        {node.type}
-                      </text>
-                      <text x="0" y="19" textAnchor="middle" fontSize="9.5" fill="var(--accent)" className="mono">
-                        {primaryIp}
-                      </text>
-                    </g>
-                  );
-                })}
-              </g>
-            </svg>
-          )}
-
-          {/* MINIMAP */}
-          {topology && topology.nodes.length > 0 && (
-            <svg className="minimap" viewBox="0 0 900 560">
-              {topology.links.map((l) => {
-                const a = nodeCoords.get(l.source.split(":")[0]);
-                const b = nodeCoords.get(l.target.split(":")[0]);
-                if (!a || !b) return null;
-                return <line key={l.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={l.up ? "#64748b" : "#ef4444"} strokeWidth="4" />;
-              })}
-              {topology.nodes.map((n) => {
-                const p = nodeCoords.get(n.id) ?? { x: 100, y: 100 };
-                return <circle key={n.id} cx={p.x} cy={p.y} r="12" fill={selectedNodes.includes(n.id) ? "#38bdf8" : "#94a3b8"} />;
-              })}
-            </svg>
-          )}
-
-          {/* CONTEXT MENU */}
-          {contextMenu && activeLabId && (
-            <div className="context-menu" style={{ left: contextMenu.x, top: contextMenu.y }}>
-              {contextMenu.kind === "node" ? (
-                <>
-                  <button onClick={() => { setTermNodeId(contextMenu.id); setBottomTab("terminal"); }}>Open Node Terminal</button>
-                  <button onClick={() => setConnectFromNode(contextMenu.id)}>Connect Link From Here</button>
-                  <button onClick={() => handleSendVisualTrace(contextMenu.id)}>Send Packet From Here</button>
-                  <button
-                    onClick={async () => {
-                      const n = topology?.nodes.find((x) => x.id === contextMenu.id);
-                      if (n) {
-                        await api.patchNode(activeLabId, n.id, { enabled: !n.enabled });
-                        refreshActiveLab(activeLabId);
-                      }
-                    }}
-                  >
-                    Toggle Node Power
-                  </button>
-                  <button
-                    style={{ color: "var(--err)" }}
-                    onClick={async () => {
-                      pushUndo(topology);
-                      await api.deleteNode(activeLabId, contextMenu.id);
-                      setSelectedNodes([]);
-                      refreshActiveLab(activeLabId);
-                    }}
-                  >
-                    Delete Node
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    onClick={async () => {
-                      const l = topology?.links.find((x) => x.id === contextMenu.id);
-                      if (l) {
-                        await api.patchLink(activeLabId, l.id, { up: !l.up });
-                        refreshActiveLab(activeLabId);
-                      }
-                    }}
-                  >
-                    Toggle Link Up / Down
-                  </button>
-                  <button
-                    style={{ color: "var(--err)" }}
-                    onClick={async () => {
-                      pushUndo(topology);
-                      await api.deleteLink(activeLabId, contextMenu.id);
-                      setSelectedLinkId(null);
-                      refreshActiveLab(activeLabId);
-                    }}
-                  >
-                    Delete Link
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-        </main>
-
-        {/* RIGHT INSPECTOR / DOCTOR / BENCH / CHAOS */}
-        <aside className="sidebar-right">
-          <div className="panel-tabs">
-            <button className={`tab-btn ${rightTab === "inspector" ? "active" : ""}`} onClick={() => setRightTab("inspector")}>Inspector</button>
-            <button className={`tab-btn ${rightTab === "doctor" ? "active" : ""}`} onClick={() => setRightTab("doctor")}>Doctor</button>
-            <button className={`tab-btn ${rightTab === "bench" ? "active" : ""}`} onClick={() => setRightTab("bench")}>Benchmark</button>
-            <button className={`tab-btn ${rightTab === "chaos" ? "active" : ""}`} onClick={() => setRightTab("chaos")}>Chaos</button>
-          </div>
-
-          <div className="panel-body">
-            {rightTab === "inspector" && (
-              <>
-                {selectedNodeObj && activeLabId ? (
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong className="mono">{selectedNodeObj.id}</strong>
-                      <span className="badge">{selectedNodeObj.type}</span>
-                    </div>
-                    <div style={{ margin: "8px 0", display: "flex", gap: 6 }}>
-                      <button className="btn" onClick={() => setConnectFromNode(selectedNodeObj.id)}>Connect Link</button>
-                      <button
-                        className="btn"
-                        onClick={async () => {
-                          await api.patchNode(activeLabId, selectedNodeObj.id, { enabled: !selectedNodeObj.enabled });
-                          refreshActiveLab(activeLabId);
-                        }}
-                      >
-                        {selectedNodeObj.enabled ? "Power Off" : "Power On"}
-                      </button>
-                    </div>
-                    <div className="section-hdr">Interfaces ({selectedNodeObj.interfaces.length})</div>
-                    {selectedNodeObj.interfaces.map((iface) => (
-                      <div key={iface.name} className="mono" style={{ fontSize: 11.5, marginBottom: 4 }}>
-                        {iface.name}: {iface.address ?? "unassigned"} (MTU {iface.mtu})
-                      </div>
-                    ))}
-                    <div className="section-hdr">Firewall Rules ({selectedNodeObj.firewall_rules.length})</div>
-                    {selectedNodeObj.firewall_rules.length === 0 ? (
-                      <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>No node-local firewall rules.</div>
-                    ) : (
-                      selectedNodeObj.firewall_rules.map((r) => (
-                        <div key={r.id} className="mono" style={{ fontSize: 11, marginBottom: 3 }}>
-                          [{r.priority}] {r.chain} {r.action.toUpperCase()} {r.protocol} {r.dst_port ? `:${r.dst_port}` : ""} ({r.id})
-                        </div>
-                      ))
-                    )}
-                    <div className="section-hdr">Services ({selectedNodeObj.services.length})</div>
-                    {selectedNodeObj.services.length === 0 ? (
-                      <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>No services configured.</div>
-                    ) : (
-                      <pre className="mono" style={{ fontSize: 11, overflow: "auto" }}>
-                        {JSON.stringify(selectedNodeObj.services, null, 2)}
-                      </pre>
-                    )}
-                  </div>
-                ) : selectedLinkObj && linkDraft && activeLabId ? (
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                      <strong className="mono">{selectedLinkObj.id}</strong>
-                      <span className={`badge ${linkDraft.up ? "ok" : "err"}`}>{linkDraft.up ? "UP" : "DOWN"}</span>
-                    </div>
-                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 10 }}>
-                      {selectedLinkObj.source} &lt;-&gt; {selectedLinkObj.target}
-                    </div>
-                    <div className="kv-row">
-                      <label>Bandwidth</label>
-                      <input className="inp mono" value={linkDraft.bandwidth} onChange={(e) => setLinkDraft({ ...linkDraft, bandwidth: e.target.value })} />
-                    </div>
-                    <div className="kv-row">
-                      <label>Latency</label>
-                      <input className="inp mono" value={linkDraft.latency} onChange={(e) => setLinkDraft({ ...linkDraft, latency: e.target.value })} />
-                    </div>
-                    <div className="kv-row">
-                      <label>Jitter</label>
-                      <input className="inp mono" value={linkDraft.jitter} onChange={(e) => setLinkDraft({ ...linkDraft, jitter: e.target.value })} />
-                    </div>
-                    <div className="kv-row">
-                      <label>Packet Loss</label>
-                      <input className="inp mono" value={linkDraft.packet_loss} onChange={(e) => setLinkDraft({ ...linkDraft, packet_loss: e.target.value })} />
-                    </div>
-                    <div className="kv-row">
-                      <label>MTU</label>
-                      <input className="inp mono" type="number" value={linkDraft.mtu} onChange={(e) => setLinkDraft({ ...linkDraft, mtu: Number(e.target.value) })} />
-                    </div>
-                    <div className="kv-row">
-                      <label>Link State</label>
-                      <label>
-                        <input type="checkbox" checked={linkDraft.up} onChange={(e) => setLinkDraft({ ...linkDraft, up: e.target.checked })} /> Connected (UP)
-                      </label>
-                    </div>
-                    <button
-                      className="btn primary"
-                      style={{ width: "100%", marginTop: 8 }}
-                      onClick={async () => {
-                        await api.patchLink(activeLabId, selectedLinkObj.id, linkDraft);
-                        setStatusMessage(`Applied live link parameters to ${selectedLinkObj.id}`);
-                        refreshActiveLab(activeLabId);
-                      }}
-                    >
-                      Apply To Engine
-                    </button>
-                  </div>
-                ) : (
-                  <div>
-                    <div className="empty-state">Select a node or link on the canvas to inspect or modify live settings.</div>
-                    {snapshots.length > 0 && activeLabId && (
-                      <>
-                        <div className="section-hdr">Snapshots ({snapshots.length})</div>
-                        {snapshots.map((s) => (
-                          <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                            <span className="mono" style={{ fontSize: 11 }}>{s.label} ({s.id})</span>
-                            <button className="btn" onClick={() => api.restoreSnapshot(activeLabId, s.id).then(() => refreshActiveLab(activeLabId))}>
-                              Restore
-                            </button>
-                          </div>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-
-            {rightTab === "doctor" && activeLabId && topology && (
-              <div>
-                <div className="kv-row">
-                  <label>Source</label>
-                  <select className="inp" value={diagSrc} onChange={(e) => setDiagSrc(e.target.value)}>
-                    {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-                  </select>
-                </div>
-                <div className="kv-row">
-                  <label>Destination</label>
-                  <select className="inp" value={diagDst} onChange={(e) => setDiagDst(e.target.value)}>
-                    {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-                  </select>
-                </div>
-                <div className="kv-row">
-                  <label>Protocol</label>
-                  <select className="inp" value={diagProto} onChange={(e) => setDiagProto(e.target.value)}>
-                    <option value="icmp">ICMP</option>
-                    <option value="http">HTTP</option>
-                    <option value="tcp">TCP</option>
-                    <option value="udp">UDP</option>
-                    <option value="dns">DNS</option>
-                  </select>
-                </div>
-                <div className="kv-row">
-                  <label>Dst Port</label>
-                  <input className="inp mono" placeholder="optional (e.g. 80)" value={diagPort} onChange={(e) => setDiagPort(e.target.value)} />
-                </div>
-                <button
-                  className="btn primary"
-                  style={{ width: "100%", marginBottom: 10 }}
-                  onClick={async () => {
-                    const res = await api.diagnose(activeLabId, {
-                      source_node: diagSrc,
-                      destination: diagDst,
-                      protocol: diagProto,
-                      dst_port: diagPort ? Number(diagPort) : undefined,
-                    });
-                    setDoctorResult(res);
-                    refreshActiveLab(activeLabId);
-                  }}
-                >
-                  Run Network Doctor
-                </button>
-                {doctorResult ? (
-                  <pre className="mono" style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>
-                    {JSON.stringify(doctorResult, null, 2)}
-                  </pre>
-                ) : (
-                  <div className="empty-state">Run deterministic diagnostics to inspect drop hops, blocking rules, and alternate paths.</div>
-                )}
-              </div>
-            )}
-
-            {rightTab === "bench" && activeLabId && topology && (
-              <div>
-                <div className="kv-row">
-                  <label>Source</label>
-                  <select className="inp" value={diagSrc} onChange={(e) => setDiagSrc(e.target.value)}>
-                    {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-                  </select>
-                </div>
-                <div className="kv-row">
-                  <label>Target</label>
-                  <select className="inp" value={diagDst} onChange={(e) => setDiagDst(e.target.value)}>
-                    {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-                  </select>
-                </div>
-                <button
-                  className="btn primary"
-                  style={{ width: "100%", marginBottom: 10 }}
-                  onClick={async () => {
-                    const res = await api.benchmark(activeLabId, {
-                      source_node: diagSrc,
-                      target: diagDst,
-                      iterations: 25,
-                      payload_bytes: 1200,
-                    });
-                    setBenchResult(res);
-                    refreshActiveLab(activeLabId);
-                  }}
-                >
-                  Run Real Benchmark (25 iters)
-                </button>
-                {benchResult ? (
-                  <pre className="mono" style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>
-                    {JSON.stringify(benchResult, null, 2)}
-                  </pre>
-                ) : (
-                  <div className="empty-state">No benchmark data yet. Click Run to measure RTT percentiles and throughput.</div>
-                )}
-              </div>
-            )}
-
-            {rightTab === "chaos" && activeLabId && (
-              <div>
-                <textarea
-                  className="inp mono"
-                  style={{ width: "100%", height: 180, fontSize: 11 }}
-                  value={chaosYaml}
-                  onChange={(e) => setChaosYaml(e.target.value)}
-                />
-                <button
-                  className="btn primary"
-                  style={{ width: "100%", margin: "6px 0 10px" }}
-                  onClick={async () => {
-                    const res = await api.chaos(activeLabId, chaosYaml);
-                    setChaosResult(res);
-                    refreshActiveLab(activeLabId);
-                  }}
-                >
-                  Execute Chaos Scenario
-                </button>
-                {chaosResult ? (
-                  <pre className="mono" style={{ fontSize: 11, whiteSpace: "pre-wrap" }}>
-                    {JSON.stringify(chaosResult, null, 2)}
-                  </pre>
-                ) : (
-                  <div className="empty-state">Define a YAML chaos scenario and execute to measure downtime and recovery.</div>
-                )}
-              </div>
-            )}
-          </div>
-        </aside>
+        {/* RIGHT INSPECTOR / DOCTOR / BENCHMARK / CHAOS */}
+        <RightPanels
+          activeLabId={activeLabId}
+          topology={topology}
+          metrics={metrics}
+          rightTab={rightTab}
+          selectedNode={selectedNodeObj}
+          selectedLink={selectedLinkObj}
+          snapshots={snapshots}
+          diagSrc={diagSrc}
+          diagDst={diagDst}
+          onSetRightTab={setRightTab}
+          onSetDiagSrc={setDiagSrc}
+          onSetDiagDst={setDiagDst}
+          onRefresh={() => activeLabId && refreshActiveLab(activeLabId)}
+          onStatus={setStatusMessage}
+          onStartConnect={(nid) => {
+            setTool("connect");
+            setConnectFromNode(nid);
+          }}
+        />
       </div>
 
-      {/* BOTTOM WORKBENCH DOCK */}
-      <section className="bottom-dock">
-        <div className="dock-tabs">
-          <button className={`tab-btn ${bottomTab === "terminal" ? "active" : ""}`} onClick={() => setBottomTab("terminal")}>
-            Integrated Terminal
-          </button>
-          <button className={`tab-btn ${bottomTab === "packets" ? "active" : ""}`} onClick={() => setBottomTab("packets")}>
-            Packet Inspector ({packets.length})
-          </button>
-          <button className={`tab-btn ${bottomTab === "events" ? "active" : ""}`} onClick={() => setBottomTab("events")}>
-            Live Telemetry & Events ({events.length})
-          </button>
-          <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-muted)" }} className="mono">
-            {statusMessage}
-            {metrics ? ` | Clock: ${(metrics.clock.now_us / 1000).toFixed(1)}ms | TX: ${metrics.total_packets_sent} | Deliv: ${metrics.total_packets_delivered} | Drop: ${metrics.total_packets_dropped}` : ""}
-          </span>
-        </div>
-
-        <div className="dock-body">
-          {bottomTab === "terminal" && (
-            <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 6 }}>
-              <form onSubmit={handleRunTerminal} style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <span className="badge">SIMULATED CONSOLE (ISOLATED)</span>
-                <select className="inp mono" value={termNodeId} onChange={(e) => setTermNodeId(e.target.value)}>
-                  {topology?.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-                </select>
-                <input
-                  className="inp mono"
-                  style={{ flex: 1 }}
-                  placeholder="Enter command: ping 10.0.2.2 | traceroute server | ip addr | ip route | dig web.local | curl http://server | help"
-                  value={termInput}
-                  onChange={(e) => setTermInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "ArrowUp" && termHistory.length > 0) {
-                      const idx = Math.min(termHistory.length - 1, termHistIdx + 1);
-                      setTermHistIdx(idx);
-                      setTermInput(termHistory[idx]);
-                    } else if (e.key === "ArrowDown" && termHistIdx > 0) {
-                      const idx = termHistIdx - 1;
-                      setTermHistIdx(idx);
-                      setTermInput(termHistory[idx]);
-                    }
-                  }}
-                />
-                <button className="btn primary" type="submit">Run</button>
-                <button className="btn" type="button" onClick={() => setTermOutput("")}>Clear</button>
-              </form>
-              <div className="terminal-box mono">
-                {termOutput || "Select a node and run commands (e.g. 'help', 'ip addr', 'ping <target>', 'curl http://<server>'). Host OS shell is strictly disabled."}
-              </div>
-            </div>
-          )}
-
-          {bottomTab === "packets" && activeLabId && (
-            <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 10, height: "100%" }}>
-              <div style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-                <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
-                  <input
-                    className="inp mono"
-                    style={{ flex: 1 }}
-                    placeholder="Filter DSL: ip.src == 10.0.1.2 && protocol == HTTP | packet.size > 64"
-                    value={packetFilter}
-                    onChange={(e) => setPacketFilter(e.target.value)}
-                  />
-                  <button className="btn primary" onClick={() => refreshActiveLab(activeLabId)}>Apply Filter</button>
-                  <button className="btn" onClick={() => api.startCapture(activeLabId)}>Start</button>
-                  <button className="btn" onClick={() => api.stopCapture(activeLabId)}>Stop</button>
-                  <a className="btn" style={{ textDecoration: "none" }} href={api.exportPacketsUrl(activeLabId, "pcap")}>PCAP</a>
-                  <a className="btn" style={{ textDecoration: "none" }} href={api.exportPacketsUrl(activeLabId, "pcapng")}>PCAPNG</a>
-                  <a className="btn" style={{ textDecoration: "none" }} href={api.exportPacketsUrl(activeLabId, "csv")}>CSV</a>
-                </div>
-                <div style={{ overflow: "auto", flex: 1 }}>
-                  {packets.length === 0 ? (
-                    <div className="empty-state">No captured packets match current filter. Send traffic or ping between nodes to inspect live frames.</div>
-                  ) : (
-                    <table className="data-table mono">
-                      <thead>
-                        <tr>
-                          <th>#</th>
-                          <th>Time(ms)</th>
-                          <th>Node</th>
-                          <th>Proto</th>
-                          <th>Source</th>
-                          <th>Destination</th>
-                          <th>Bytes</th>
-                          <th>Summary</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {packets.map((p) => (
-                          <tr
-                            key={p.id}
-                            className={selectedPacket?.id === p.id ? "selected" : ""}
-                            onClick={() => setSelectedPacket(p)}
-                          >
-                            <td>{p.id}</td>
-                            <td>{(p.timestamp_us / 1000).toFixed(2)}</td>
-                            <td>{p.node_id}:{p.interface}</td>
-                            <td>{p.protocol}</td>
-                            <td>{p.src_ip ?? "-"}{p.src_port ? `:${p.src_port}` : ""}</td>
-                            <td>{p.dst_ip ?? "-"}{p.dst_port ? `:${p.dst_port}` : ""}</td>
-                            <td>{p.size}</td>
-                            <td>{p.summary}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              </div>
-
-              <div style={{ overflow: "auto", borderLeft: "1px solid var(--border)", paddingLeft: 10 }}>
-                {selectedPacket ? (
-                  <>
-                    <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                      Frame #{selectedPacket.id} — {selectedPacket.protocol} ({selectedPacket.size}B)
-                      {selectedPacket.encrypted && <span className="badge warn" style={{ marginLeft: 6 }}>ENCRYPTED PAYLOAD</span>}
-                    </div>
-                    {selectedPacket.layers.map((layer, idx) => (
-                      <div key={idx} style={{ marginBottom: 6 }}>
-                        <div style={{ fontWeight: 600, color: "var(--accent)", fontSize: 11.5 }}>{layer.name}</div>
-                        {layer.fields.map((f, fi) => (
-                          <div key={fi} className="mono" style={{ fontSize: 11, paddingLeft: 8 }}>
-                            {f.name}: {f.value}
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                    <div className="section-hdr">Hexadecimal View</div>
-                    <pre className="mono" style={{ fontSize: 10.5, margin: 0 }}>{formatHexDump(selectedPacket.raw)}</pre>
-                  </>
-                ) : (
-                  <div className="empty-state">Select a captured packet row to inspect its decoded header tree and raw hex bytes.</div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {bottomTab === "events" && (
-            <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 10, height: "100%" }}>
-              <div style={{ overflow: "auto" }}>
-                {events.length === 0 ? (
-                  <div className="empty-state">No simulation events recorded yet.</div>
-                ) : (
-                  <table className="data-table mono">
-                    <thead>
-                      <tr><th>Seq</th><th>Clock(ms)</th><th>Category</th><th>Message</th></tr>
-                    </thead>
-                    <tbody>
-                      {events.slice().reverse().map((ev) => (
-                        <tr key={ev.seq}>
-                          <td>{ev.seq}</td>
-                          <td>{(ev.timestamp_us / 1000).toFixed(2)}</td>
-                          <td>{ev.category}</td>
-                          <td>{ev.message}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-              <div style={{ borderLeft: "1px solid var(--border)", paddingLeft: 10 }}>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>Observed Link Latency Telemetry (ms)</div>
-                {latencySeries.length < 2 ? (
-                  <div className="empty-state">Awaiting real live link samples from WebSocket telemetry stream.</div>
-                ) : (
-                  <svg width="100%" height="120" viewBox="0 0 320 120" style={{ background: "var(--bg-elev)", borderRadius: 4 }}>
-                    {(() => {
-                      const maxVal = Math.max(...latencySeries.map((p) => p.ms), 1);
-                      const pts = latencySeries
-                        .map((p, i) => `${(i / (latencySeries.length - 1)) * 300 + 10},${105 - (p.ms / maxVal) * 85}`)
-                        .join(" ");
-                      return (
-                        <>
-                          <polyline fill="none" stroke="var(--accent)" strokeWidth="2" points={pts} />
-                          <text x="10" y="14" fontSize="10" fill="var(--text-muted)" className="mono">
-                            peak: {maxVal.toFixed(2)} ms | latest: {latencySeries[latencySeries.length - 1].ms.toFixed(2)} ms
-                          </text>
-                        </>
-                      );
-                    })()}
-                  </svg>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      </section>
+      {/* BOTTOM MULTI-TAB WORKBENCH DOCK */}
+      <BottomDock
+        activeLabId={activeLabId}
+        topology={topology}
+        metrics={metrics}
+        bottomTab={bottomTab}
+        termNodeId={termNodeId}
+        packets={packets}
+        packetStats={packetStats}
+        packetFilter={packetFilter}
+        events={events}
+        latencySeries={latencySeries}
+        statusMessage={statusMessage}
+        onSetBottomTab={setBottomTab}
+        onSetTermNodeId={setTermNodeId}
+        onSetPacketFilter={setPacketFilter}
+        onRefresh={() => activeLabId && refreshActiveLab(activeLabId)}
+        onStatus={setStatusMessage}
+      />
     </div>
   );
 }
