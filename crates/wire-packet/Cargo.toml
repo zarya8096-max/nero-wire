@@ -1,0 +1,18 @@
+[package]
+name = "wire-packet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Binary network protocol parsers/encoders, safe Packet Filter DSL, PCAP/PCAPNG I/O, and flow inspection for Nero Wire"
+
+[dependencies]
+wire-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
