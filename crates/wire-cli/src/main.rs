@@ -18,7 +18,7 @@ use wire_mcp::{
     discover_local_server, probe_mcp_endpoint, render_client_config, McpBridge, McpConfig,
     McpServer,
 };
-use wire_packet::{export_csv, export_json, write_pcap, write_pcapng};
+use wire_packet::{export_csv, export_json, read_pcap, read_pcapng, write_pcap, write_pcapng};
 use wire_plugins::{PluginManifest, PluginRegistry};
 use wire_runtime::PlatformCapabilityMatrix;
 use wire_simulator::{execute_console_command, SimulationEngine};
@@ -236,6 +236,11 @@ enum CaptureCmd {
         format: String,
         #[arg(long, short)]
         output: PathBuf,
+    },
+    /// Import a standard `.pcap` or `.pcapng` capture file into the active lab session.
+    Import {
+        /// Path to the `.pcap` or `.pcapng` file to import.
+        file: PathBuf,
     },
 }
 
@@ -892,6 +897,48 @@ routes:
                         packets.len(),
                         output.display()
                     );
+                }
+                CaptureCmd::Import { file } => {
+                    let bytes = std::fs::read(&file)?;
+                    if bytes.len() < 4 {
+                        return Err(WireError::ParseError(
+                            "capture file is too short to be PCAP or PCAPNG".into(),
+                        ));
+                    }
+                    let limits = wire_core::InputLimits::default();
+                    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let (fmt, parsed) = if magic == 0x0a0d_0d0a {
+                        ("pcapng", read_pcapng(&bytes, &limits)?)
+                    } else {
+                        ("pcap", read_pcap(&bytes, &limits)?)
+                    };
+                    let imported = engine.capture.import_packets(parsed);
+                    PersistedSession::save(
+                        &cli.state_dir,
+                        &cli.session,
+                        &sess.lab_id,
+                        sess.source_file,
+                        sess.started_at,
+                        &engine,
+                        sess.capture_nodes,
+                    )?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "imported": imported,
+                                "format": fmt,
+                                "file": file,
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!(
+                            "Imported {} packets ({fmt}) from {}",
+                            imported,
+                            file.display()
+                        );
+                    }
                 }
             }
             Ok(())

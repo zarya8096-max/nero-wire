@@ -19,13 +19,14 @@ use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use wire_analysis::{
-    benchmark::run_benchmark, export_lab_report, BenchmarkConfig, ChaosRunner, ChaosScenario,
-    NetworkDoctor, ReportFormat,
+    benchmark::{compare_benchmarks, run_benchmark},
+    export_lab_report, BenchmarkConfig, ChaosRunner, ChaosScenario, NetworkDoctor, ReportFormat,
 };
 use wire_core::{
-    Bandwidth, CidrAddr, PacketLoss, RuntimeMode, SimDuration, WireError, ENGINE_VERSION,
+    Bandwidth, CidrAddr, InputLimits, PacketLoss, RuntimeMode, SimDuration, WireError,
+    ENGINE_VERSION,
 };
-use wire_packet::{export_csv, export_json, write_pcap, write_pcapng};
+use wire_packet::{export_csv, export_json, read_pcap, read_pcapng, write_pcap, write_pcapng};
 use wire_runtime::{compare_vpn_configs, VpnProxyEvalConfig};
 use wire_simulator::{execute_console_command, PacketRequest};
 use wire_storage::SnapshotKind;
@@ -126,7 +127,9 @@ pub fn build_router(state: Arc<AppState>, config: &ApiConfig) -> Router {
         .route("/labs/:id/packets", get(query_packets))
         .route("/labs/:id/packets/stats", get(packet_stats))
         .route("/labs/:id/packets/export", get(export_packets))
+        .route("/labs/:id/packets/import", post(import_packets))
         .route("/labs/:id/benchmark", post(run_lab_benchmark))
+        .route("/labs/:id/benchmarks", get(list_lab_benchmarks))
         .route("/labs/:id/vpn/evaluate", post(evaluate_vpn))
         .route("/labs/:id/chaos", post(run_chaos))
         .route("/labs/:id/diagnose", post(diagnose_lab))
@@ -1317,9 +1320,69 @@ async fn packet_stats(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mgr = state.manager.lock().unwrap();
     let inst = mgr.get(&id)?;
-    Ok(Json(
-        serde_json::to_value(inst.engine.capture.stats()).unwrap_or_default(),
-    ))
+    let stats = inst.engine.capture.stats();
+    let mut val = serde_json::to_value(&stats).unwrap_or_default();
+    let plugin_notes: Vec<serde_json::Value> = {
+        let reg = state.plugins.lock().unwrap();
+        inst.engine
+            .capture
+            .all_packets()
+            .iter()
+            .flat_map(|p| {
+                reg.run_packet_analyzers(p)
+                    .into_iter()
+                    .map(move |(pid, note)| {
+                        serde_json::json!({
+                            "packet_id": p.id,
+                            "plugin_id": pid,
+                            "note": note,
+                        })
+                    })
+            })
+            .take(200)
+            .collect()
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "plugin_annotations".into(),
+            serde_json::Value::Array(plugin_notes),
+        );
+    }
+    Ok(Json(val))
+}
+
+async fn import_packets(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let limits = InputLimits::default();
+    if body.len() < 4 {
+        return Err(WireError::ParseError(
+            "uploaded capture file is too short to be PCAP or PCAPNG".into(),
+        )
+        .into());
+    }
+    let magic = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    let (format, parsed) = if magic == 0x0a0d_0d0a {
+        ("pcapng", read_pcapng(&body, &limits)?)
+    } else {
+        ("pcap", read_pcap(&body, &limits)?)
+    };
+    let imported = {
+        let mut mgr = state.manager.lock().unwrap();
+        let inst = mgr.get_mut(&id)?;
+        inst.engine.capture.import_packets(parsed)
+    };
+    state.emit(
+        &id,
+        "mcp_mutation",
+        serde_json::json!({ "lab_id": id, "imported_packets": imported, "format": format }),
+    );
+    Ok(Json(serde_json::json!({
+        "imported": imported,
+        "format": format,
+    })))
 }
 
 async fn export_packets(
@@ -1380,6 +1443,31 @@ async fn run_lab_benchmark(
         serde_json::to_value(&report).unwrap_or_default(),
     );
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn list_lab_benchmarks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<serde_json::Value> {
+    let runs = state
+        .last_benchmarks
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    let comparison = if runs.len() >= 2 {
+        Some(compare_benchmarks(
+            &runs[runs.len() - 2],
+            &runs[runs.len() - 1],
+        ))
+    } else {
+        None
+    };
+    Json(serde_json::json!({
+        "runs": runs,
+        "latest_comparison": comparison,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1466,9 +1554,14 @@ async fn diagnose_lab(
         )?),
         _ => None,
     };
+    let plugin_findings = {
+        let reg = state.plugins.lock().unwrap();
+        reg.run_topology_diagnostics(&inst.engine.topology)
+    };
     Ok(Json(serde_json::json!({
         "audit": audit,
         "connectivity": connectivity,
+        "plugin_findings": plugin_findings,
     })))
 }
 

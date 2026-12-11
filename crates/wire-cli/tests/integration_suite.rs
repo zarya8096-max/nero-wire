@@ -819,5 +819,137 @@ fn live_mcp_bridge_and_doctor_connect_agent_to_authenticated_running_app() {
     let _ = shutdown_tx.send(());
 }
 
+/// Verifies realistic console tools (`mtr`, `iperf3`, `nc`, `tcpdump`, `ip link/route`, `conntrack`),
+/// paired DNS transactions, full TCP SYN/SYN-ACK/FIN streams, PCAP import, and active plugins.
+#[test]
+fn realistic_console_tools_tcp_dns_streams_pcap_import_and_plugins() {
+    let root = repo_root();
+    let yaml = std::fs::read_to_string(root.join("examples/acceptance-lab.yaml")).unwrap();
+    let (mut topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+    // Reduce link MTU on one link so MtuConsistencyPlugin emits a real finding
+    topo.links[0].mtu = 1400;
+
+    let mut sim = SimulationEngine::new(topo);
+    sim.start();
+
+    // 1. Paired DNS lookup -> CaptureStats MUST pair query + response with latency_us!
+    let dns = sim.dns_lookup("pc-1", None, "app.nerowire.local").unwrap();
+    assert!(dns.resolved);
+    let stats_after_dns = sim.capture.stats();
+    assert!(
+        stats_after_dns
+            .dns_transactions
+            .iter()
+            .any(|t| t.qname == "app.nerowire.local"
+                && t.response_time_us.is_some()
+                && t.rcode == Some(0)),
+        "expected paired DNS transaction with response_time_us and NOERROR rcode"
+    );
+
+    // 2. HTTP request -> CaptureStats MUST track full TCP SYN + SYN-ACK + FIN stream!
+    let http = sim
+        .http_request("pc-1", "app.nerowire.local", 80, "/")
+        .unwrap();
+    assert!(http.success);
+    let stats_after_http = sim.capture.stats();
+    assert!(
+        stats_after_http
+            .tcp_streams
+            .iter()
+            .any(|s| s.saw_syn && s.saw_syn_ack && s.saw_fin),
+        "expected full TCP handshake + FIN teardown in Packet Inspector TCP stream stats"
+    );
+
+    // 3. Realistic console tools: mtr, iperf3, nc, tcpdump, curl -i, ip link, conntrack
+    let mtr = execute_console_command(&mut sim, "pc-1", "mtr -c 2 web-1").unwrap();
+    assert_eq!(mtr.exit_code, 0);
+    assert!(mtr.stdout.contains("Loss%"));
+
+    let iperf = execute_console_command(&mut sim, "pc-1", "iperf3 -c web-1 -t 2").unwrap();
+    assert_eq!(iperf.exit_code, 0);
+    assert!(iperf.stdout.contains("Mbits/sec"));
+
+    let nc_open = execute_console_command(&mut sim, "pc-1", "nc -zv web-1 80").unwrap();
+    assert_eq!(nc_open.exit_code, 0);
+    assert!(nc_open.stdout.contains("succeeded"));
+
+    let nc_closed = execute_console_command(&mut sim, "pc-1", "nc -zv web-1 9999").unwrap();
+    assert_ne!(nc_closed.exit_code, 0);
+    assert!(nc_closed.stderr.contains("Connection refused"));
+
+    let td = execute_console_command(&mut sim, "pc-1", "tcpdump -c 5").unwrap();
+    assert_eq!(td.exit_code, 0);
+    assert!(td.stdout.contains("listening on pc-1"));
+
+    let curl_i = execute_console_command(&mut sim, "pc-1", "curl -i http://web-1/").unwrap();
+    assert_eq!(curl_i.exit_code, 0);
+    assert!(curl_i.stdout.contains("X-Backend-Node:"));
+
+    // Live interface down/up via `ip link set`
+    let down = execute_console_command(&mut sim, "pc-1", "ip link set eth0 down").unwrap();
+    assert_eq!(down.exit_code, 0);
+    assert!(
+        !sim.topology
+            .node("pc-1")
+            .unwrap()
+            .interface("eth0")
+            .unwrap()
+            .enabled
+    );
+    let up = execute_console_command(&mut sim, "pc-1", "ip link set eth0 up").unwrap();
+    assert_eq!(up.exit_code, 0);
+    assert!(
+        sim.topology
+            .node("pc-1")
+            .unwrap()
+            .interface("eth0")
+            .unwrap()
+            .enabled
+    );
+
+    // 4. Real PCAP export -> import round-trip into a fresh capture buffer
+    let raw_pcap = write_pcap(&sim.capture.all_packets());
+    let decoded = wire_packet::read_pcap(&raw_pcap, &wire_core::InputLimits::default()).unwrap();
+    let mut fresh_buf = wire_packet::PacketCaptureBuffer::new(&wire_core::InputLimits::default());
+    let imported = fresh_buf.import_packets(decoded);
+    assert!(imported > 0);
+    assert_eq!(fresh_buf.query(None, 0, 5).unwrap().packets.len(), 5);
+
+    // 5. Built-in plugins fire on real low-MTU link & TLS ClientHello SNI frame
+    let tls_trace = sim
+        .send_packet(PacketRequest {
+            source_node: "pc-1".into(),
+            destination: "web-1".into(),
+            protocol: "https".into(),
+            dst_port: Some(443),
+            src_port: None,
+            payload_bytes: 120,
+            ttl: 64,
+            http_path: None,
+            dns_qname: Some("secure.nerowire.local".into()),
+        })
+        .unwrap();
+    assert!(tls_trace.delivered);
+
+    let reg = wire_plugins::PluginRegistry::with_builtin_examples();
+    let topo_notes = reg.run_topology_diagnostics(&sim.topology);
+    assert!(topo_notes
+        .iter()
+        .any(|n| n.plugin_id == "nerowire.mtu-guard"));
+    let sni_notes: Vec<_> = sim
+        .capture
+        .all_packets()
+        .iter()
+        .flat_map(|p| reg.run_packet_analyzers(p))
+        .collect();
+    assert!(
+        sni_notes
+            .iter()
+            .any(|(pid, note)| pid == "nerowire.tls-sni-auditor"
+                && note.contains("secure.nerowire.local")),
+        "expected TLS SNI audit plugin to extract secure.nerowire.local from ClientHello metadata"
+    );
+}
+
 #[allow(dead_code)]
 fn _keep_loss(_: PacketLoss) {}
