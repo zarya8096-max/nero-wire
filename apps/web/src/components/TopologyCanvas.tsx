@@ -7,6 +7,7 @@ import {
   TopologySpec,
 } from "../api";
 import { deviceAccentColor, DeviceGlyph } from "./DeviceGlyph";
+import { useI18n } from "../i18n";
 
 export type OverlayMode = "none" | "health" | "bandwidth" | "latency" | "loss";
 export type CanvasTool = "select" | "connect";
@@ -89,6 +90,7 @@ export const TopologyCanvas: React.FC<Props> = ({
   onCreateBlankLab,
   onLaunchTemplate,
 }) => {
+  const { tr } = useI18n();
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 36, y: 28 });
   const [gridSnap, setGridSnap] = useState(true);
@@ -171,25 +173,33 @@ export const TopologyCanvas: React.FC<Props> = ({
               onSetTool("select");
               onSetConnectFrom(null);
             }}
-            title="Select & Move (V)"
+            title={`${tr.selectTool} (V)`}
           >
-            Select
+            {tr.selectTool}
           </button>
           <button
             className={tool === "connect" ? "active" : ""}
             onClick={() => onSetTool("connect")}
-            title="Wire Link Between Nodes (C)"
+            title={`${tr.connectLinkTool} (C)`}
           >
-            Connect Link
+            {tr.connectLinkTool}
           </button>
         </div>
 
         <div className="divider-v" />
 
         <div className="btn-group" aria-label="Telemetry overlay">
-          {(["none", "health", "bandwidth", "latency", "loss"] as OverlayMode[]).map((m) => (
+          {(
+            [
+              ["none", tr.overlayNone],
+              ["health", tr.overlayHealth],
+              ["bandwidth", tr.overlayBandwidth],
+              ["latency", tr.overlayLatency],
+              ["loss", tr.overlayLoss],
+            ] as Array<[OverlayMode, string]>
+          ).map(([m, lbl]) => (
             <button key={m} className={overlay === m ? "active" : ""} onClick={() => onSetOverlay(m)}>
-              {m === "bandwidth" ? "BW" : m[0].toUpperCase() + m.slice(1)}
+              {lbl}
             </button>
           ))}
         </div>
@@ -201,18 +211,18 @@ export const TopologyCanvas: React.FC<Props> = ({
           {Math.round(zoom * 100)}%
         </span>
         <button className="btn" onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.15).toFixed(2)))}>+</button>
-        <button className="btn" onClick={fitView}>Fit</button>
+        <button className="btn" onClick={fitView}>{tr.fit}</button>
         <button className="btn" onClick={() => setGridSnap((g) => !g)}>
-          Snap: {gridSnap ? "ON" : "OFF"}
+          {gridSnap ? tr.snapOn : tr.snapOff}
         </button>
-        <button className="btn" onClick={onAutoLayout} disabled={!topology}>Layout</button>
-        <button className="btn" onClick={onUndo} disabled={!canUndo}>Undo</button>
-        <button className="btn" onClick={onRedo} disabled={!canRedo}>Redo</button>
+        <button className="btn" onClick={onAutoLayout} disabled={!topology}>{tr.layout}</button>
+        <button className="btn" onClick={onUndo} disabled={!canUndo}>{tr.undo}</button>
+        <button className="btn" onClick={onRedo} disabled={!canRedo}>{tr.redo}</button>
 
         {connectFromNode && (
           <span className="pill warn">
-            Wiring from <strong className="mono">{connectFromNode}</strong> — click destination node
-            <button className="btn" style={{ padding: "1px 5px" }} onClick={() => onSetConnectFrom(null)}>Esc</button>
+            {tr.wiringFrom} <strong className="mono">{connectFromNode}</strong> — {tr.clickDestination}
+            <button className="btn" style={{ padding: "1px 5px" }} onClick={() => onSetConnectFrom(null)}>{tr.esc}</button>
           </span>
         )}
         {errorMessage && <span className="pill err" style={{ marginLeft: "auto" }}>{errorMessage}</span>}
@@ -236,18 +246,17 @@ export const TopologyCanvas: React.FC<Props> = ({
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
                 <DeviceGlyph type="router" size={24} />
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 14 }}>Nero Wire Engineering Workbench</div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{tr.welcomeTitle}</div>
                   <div style={{ fontSize: 11.5, color: "var(--text-dim)" }}>
-                    Design. Connect. Simulate. Analyze. — Live Rust Discrete-Event Engine
+                    {tr.welcomeSubtitle}
                   </div>
                 </div>
               </div>
-              <p style={{ color: "var(--text-dim)", margin: "0 0 14px", lineHeight: 1.5 }}>
-                Start an empty isolated lab or launch one of the 20 verified engineering topologies. Every node counter,
-                link delay, packet frame, and Network Doctor finding comes directly from the live backend engine.
+              <p style={{ color: "var(--text-dim)", margin: "0 0 14px", lineHeight: 1.6 }}>
+                {tr.welcomeDesc}
               </p>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button className="btn primary" onClick={onCreateBlankLab}>+ Create Empty Lab</button>
+                <button className="btn primary" onClick={onCreateBlankLab}>{tr.createEmptyLab}</button>
                 {templates.slice(0, 3).map((t) => (
                   <button key={t.name} className="btn" onClick={() => onLaunchTemplate(t.name)}>
                     {t.name}
@@ -558,8 +567,8 @@ export const TopologyCanvas: React.FC<Props> = ({
           <div className="trace-banner mono">
             <span className={`pill ${activeTrace.delivered ? "ok" : "err"}`}>
               {activeTrace.delivered
-                ? `DELIVERED ${(activeTrace.total_latency_us / 1000).toFixed(2)}ms`
-                : `DROPPED @ ${activeTrace.drop_node ?? "?"}`}
+                ? `${tr.deliveredLabel} ${(activeTrace.total_latency_us / 1000).toFixed(2)}ms`
+                : `${tr.droppedAtLabel} ${activeTrace.drop_node ?? "?"}`}
             </span>
             <span>
               {activeTrace.hops.map((h, i) => (
@@ -619,16 +628,16 @@ export const TopologyCanvas: React.FC<Props> = ({
           <div className="context-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
             {ctxMenu.kind === "node" ? (
               <>
-                <button onClick={() => onOpenTerminal(ctxMenu.id)}>Open Node Terminal <span className="mono" style={{ color: "var(--text-faint)" }}>2×Click</span></button>
-                <button onClick={() => onSetConnectFrom(ctxMenu.id)}>Wire Link From Node <span className="mono" style={{ color: "var(--text-faint)" }}>C</span></button>
-                <button onClick={() => onTraceFromNode(ctxMenu.id)}>Trace Packet From Here</button>
-                <button onClick={() => onToggleNodePower(ctxMenu.id)}>Toggle Power State</button>
-                <button style={{ color: "var(--err)" }} onClick={() => onDeleteNode(ctxMenu.id)}>Delete Node</button>
+                <button onClick={() => onOpenTerminal(ctxMenu.id)}>{tr.ctxOpenTerminal} <span className="mono" style={{ color: "var(--text-faint)" }}>2×Click</span></button>
+                <button onClick={() => onSetConnectFrom(ctxMenu.id)}>{tr.ctxWireLink} <span className="mono" style={{ color: "var(--text-faint)" }}>C</span></button>
+                <button onClick={() => onTraceFromNode(ctxMenu.id)}>{tr.ctxTraceHere}</button>
+                <button onClick={() => onToggleNodePower(ctxMenu.id)}>{tr.ctxTogglePower}</button>
+                <button style={{ color: "var(--err)" }} onClick={() => onDeleteNode(ctxMenu.id)}>{tr.ctxDeleteNode}</button>
               </>
             ) : (
               <>
-                <button onClick={() => onToggleLinkUp(ctxMenu.id)}>Toggle Link UP / DOWN</button>
-                <button style={{ color: "var(--err)" }} onClick={() => onDeleteLink(ctxMenu.id)}>Disconnect & Delete Link</button>
+                <button onClick={() => onToggleLinkUp(ctxMenu.id)}>{tr.ctxToggleLinkUp}</button>
+                <button style={{ color: "var(--err)" }} onClick={() => onDeleteLink(ctxMenu.id)}>{tr.ctxDeleteLink}</button>
               </>
             )}
           </div>

@@ -7,6 +7,7 @@ import {
   McpStatusResponse,
   saveApiToken,
 } from "../api";
+import { useI18n } from "../i18n";
 
 type ClientKind = "antigravity" | "claude-code" | "codex" | "cursor" | "claude-desktop";
 type TransportKind = "http" | "stdio-bridge";
@@ -137,6 +138,7 @@ export const McpConnectModal: React.FC<Props> = ({
   onClose,
   onRefreshStatus,
 }) => {
+  const { tr } = useI18n();
   const defaultOrigin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7878";
   const [targetMode, setTargetMode] = useState<"local" | "remote">("local");
   const [remoteUrl, setRemoteUrl] = useState("https://your-linux-server:7878");
@@ -188,50 +190,50 @@ export const McpConnectModal: React.FC<Props> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className={`led ${liveSessions.length > 0 ? "ok" : "warn"}`} />
             <span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
-              CONNECT AI AGENT VIA MCP
+              {tr.mcpModalTitle}
             </span>
-            <span className="pill ok mono">{mcpStatus?.tool_count ?? 44} TOOLS</span>
+            <span className="pill ok mono">{mcpStatus?.tool_count ?? 44}</span>
             <span className="pill mono">MCP 2025-03-26</span>
           </div>
-          <button className="btn" onClick={onClose}>Close</button>
+          <button className="btn" onClick={onClose}>{tr.close}</button>
         </div>
 
         <div className="mcp-modal-body">
           {/* LEFT: CONNECTION CONFIGURATOR */}
           <div className="mcp-col">
             <div className="form-row">
-              <label>Where is this Nero Wire app running?</label>
+              <label>{tr.mcpWhereRunning}</label>
               <div className="btn-group">
                 <button
                   style={targetMode === "local" ? { background: "var(--accent-bg)", color: "var(--accent)" } : undefined}
                   onClick={() => setTargetMode("local")}
                 >
-                  This App ({defaultOrigin})
+                  {tr.mcpThisApp} ({defaultOrigin})
                 </button>
                 <button
                   style={targetMode === "remote" ? { background: "var(--accent-bg)", color: "var(--accent)" } : undefined}
                   onClick={() => setTargetMode("remote")}
                 >
-                  Remote Linux Server
+                  {tr.mcpRemoteServer}
                 </button>
               </div>
             </div>
 
             {targetMode === "remote" && (
               <div className="form-row">
-                <label>Remote Server URL</label>
+                <label>{tr.mcpRemoteUrl}</label>
                 <input
                   className="inp mono"
                   value={remoteUrl}
                   onChange={(e) => setRemoteUrl(e.target.value)}
-                  placeholder="https://lab.example.com:7878 or http://10.0.0.5:7878"
+                  placeholder="https://lab.example.com:7878"
                 />
               </div>
             )}
 
             <div className="form-row">
               <label>
-                Bearer API Token {mcpStatus?.auth_required ? "(REQUIRED BY SERVER)" : "(Optional on localhost, required on remote servers)"}
+                {tr.mcpTokenLabel} {mcpStatus?.auth_required ? tr.mcpTokenReq : tr.mcpTokenOpt}
               </label>
               <div style={{ display: "flex", gap: 6 }}>
                 <input
@@ -242,11 +244,11 @@ export const McpConnectModal: React.FC<Props> = ({
                     setToken(e.target.value);
                     saveApiToken(e.target.value);
                   }}
-                  placeholder="Paste NEROWIRE_API_TOKEN (from /etc/nerowire/server.env)"
+                  placeholder="NEROWIRE_API_TOKEN"
                   style={{ flex: 1 }}
                 />
                 <button className="btn primary" onClick={handleProbe} disabled={probing}>
-                  {probing ? "Testing..." : "Test /mcp"}
+                  {probing ? tr.mcpTesting : tr.mcpTestBtn}
                 </button>
               </div>
               {probeResult && (
@@ -264,7 +266,7 @@ export const McpConnectModal: React.FC<Props> = ({
             </div>
 
             <div className="form-row">
-              <label>AI Coding Agent Client</label>
+              <label>{tr.mcpClientLabel}</label>
               <div className="btn-group">
                 {(
                   [
@@ -288,19 +290,19 @@ export const McpConnectModal: React.FC<Props> = ({
 
             {client !== "claude-desktop" && (
               <div className="form-row">
-                <label>Transport Mode</label>
+                <label>{tr.mcpTransportLabel}</label>
                 <div className="btn-group">
                   <button
                     style={transport === "http" ? { background: "var(--accent-bg)", color: "var(--accent)" } : undefined}
                     onClick={() => setTransport("http")}
                   >
-                    Direct Streamable HTTP (/mcp)
+                    {tr.mcpTransportHttp}
                   </button>
                   <button
                     style={transport === "stdio-bridge" ? { background: "var(--accent-bg)", color: "var(--accent)" } : undefined}
                     onClick={() => setTransport("stdio-bridge")}
                   >
-                    Stdio Bridge (nerowire mcp connect)
+                    {tr.mcpTransportBridge}
                   </button>
                 </div>
               </div>
@@ -310,7 +312,7 @@ export const McpConnectModal: React.FC<Props> = ({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <label className="mono">{config.targetFile}</label>
                 <button className="btn primary" onClick={handleCopy}>
-                  {copied ? "Copied!" : "Copy Config"}
+                  {copied ? tr.mcpCopied : tr.mcpCopyConfig}
                 </button>
               </div>
               <pre className="code-pre mono">{config.snippet}</pre>
@@ -318,7 +320,7 @@ export const McpConnectModal: React.FC<Props> = ({
             </div>
 
             <div className="form-row">
-              <label>CLI Verify Command (run on agent machine)</label>
+              <label>{tr.mcpCliVerify}</label>
               <pre className="code-pre mono" style={{ padding: "6px 8px" }}>
                 {token.trim()
                   ? `nerowire mcp doctor --url ${effectiveUrl.replace(/\/+$/, "")} --token "${token.trim()}"`
@@ -328,19 +330,19 @@ export const McpConnectModal: React.FC<Props> = ({
           </div>
 
           {/* RIGHT: CONNECTED AGENTS & LIVE ACTIVITY */}
-          <div className="mcp-col" style={{ borderLeft: "1px solid var(--border)", paddingLeft: 14 }}>
+          <div className="mcp-col" style={{ borderInlineStart: "1px solid var(--border)", paddingInlineStart: 14 }}>
             <div className="sec-hdr">
-              <span>Connected AI Agents ({liveSessions.length})</span>
+              <span>{tr.mcpConnectedAgents} ({liveSessions.length})</span>
               <button className="btn" onClick={onRefreshStatus} style={{ padding: "2px 6px", fontSize: 10 }}>
-                Refresh
+                {tr.refresh}
               </button>
             </div>
 
             {liveSessions.length === 0 ? (
               <div className="empty-box" style={{ marginBottom: 12 }}>
-                No external MCP agent connected yet.
+                {tr.mcpNoAgents}
                 <div style={{ marginTop: 6, fontSize: 11 }}>
-                  Paste the config on the left into Antigravity, Claude Code, Codex, Cursor, or Claude Desktop — any lab or node the agent edits appears live on your canvas.
+                  {tr.mcpNoAgentsHint}
                 </div>
               </div>
             ) : (
@@ -351,7 +353,7 @@ export const McpConnectModal: React.FC<Props> = ({
                       <span className="mono" style={{ fontWeight: 700, color: "var(--ok)" }}>
                         ● {s.client_name} <span style={{ color: "var(--text-dim)", fontWeight: 400 }}>v{s.client_version}</span>
                       </span>
-                      <span className="pill mono">{s.tool_calls} calls</span>
+                      <span className="pill mono">{s.tool_calls}</span>
                     </div>
                     <div className="mono" style={{ fontSize: 10, color: "var(--text-dim)", marginTop: 3 }}>
                       sid={s.session_id.slice(0, 8)} · proto={s.protocol_version}
@@ -363,11 +365,11 @@ export const McpConnectModal: React.FC<Props> = ({
             )}
 
             <div className="sec-hdr">
-              <span>Live Agent Tool Stream ({liveActivity.length})</span>
+              <span>{tr.mcpLiveStream} ({liveActivity.length})</span>
             </div>
             <div style={{ maxHeight: 280, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
               {liveActivity.length === 0 ? (
-                <div className="empty-box">Tool calls executed by connected AI agents will stream here in real time.</div>
+                <div className="empty-box">{tr.mcpNoStream}</div>
               ) : (
                 liveActivity.map((a) => (
                   <div key={a.id} className="agent-row" style={{ padding: "5px 8px" }}>

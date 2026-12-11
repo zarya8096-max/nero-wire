@@ -11,6 +11,7 @@ import {
   TopologySpec,
 } from "../api";
 import { DeviceGlyph } from "./DeviceGlyph";
+import { useI18n } from "../i18n";
 
 export type RightTab = "inspector" | "doctor" | "bench" | "chaos";
 
@@ -87,6 +88,7 @@ export const RightPanels: React.FC<Props> = ({
   onStatus,
   onStartConnect,
 }) => {
+  const { tr } = useI18n();
   // Link editor draft
   const [linkDraft, setLinkDraft] = useState<{
     bandwidth: string;
@@ -155,16 +157,16 @@ export const RightPanels: React.FC<Props> = ({
     <aside className="sidebar-right">
       <div className="tabs-bar">
         <button className={`tab-btn ${rightTab === "inspector" ? "active" : ""}`} onClick={() => onSetRightTab("inspector")}>
-          Inspector
+          {tr.tabInspector}
         </button>
         <button className={`tab-btn ${rightTab === "doctor" ? "active" : ""}`} onClick={() => onSetRightTab("doctor")}>
-          Doctor
+          {tr.tabDoctor}
         </button>
         <button className={`tab-btn ${rightTab === "bench" ? "active" : ""}`} onClick={() => onSetRightTab("bench")}>
-          Benchmark
+          {tr.tabBenchmark}
         </button>
         <button className={`tab-btn ${rightTab === "chaos" ? "active" : ""}`} onClick={() => onSetRightTab("chaos")}>
-          Chaos
+          {tr.tabChaos}
         </button>
       </div>
 
@@ -184,34 +186,34 @@ export const RightPanels: React.FC<Props> = ({
                   </div>
                   <span className={`pill ${selectedNode.enabled ? "ok" : "err"}`}>
                     <span className={`led ${selectedNode.enabled ? "ok" : "err"}`} />
-                    {selectedNode.enabled ? "ONLINE" : "OFFLINE"}
+                    {selectedNode.enabled ? tr.online : tr.offline}
                   </span>
                 </div>
 
                 <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
-                  <button className="btn" onClick={() => onStartConnect(selectedNode.id)}>+ Wire Link</button>
+                  <button className="btn" onClick={() => onStartConnect(selectedNode.id)}>{tr.wireLinkBtn}</button>
                   <button
                     className={`btn ${selectedNode.enabled ? "danger" : "ok"}`}
                     onClick={async () => {
                       await api.patchNode(activeLabId, selectedNode.id, { enabled: !selectedNode.enabled });
-                      onStatus(`${selectedNode.id} ${selectedNode.enabled ? "powered off" : "powered on"}`);
+                      onStatus(`${selectedNode.id}: ${selectedNode.enabled ? tr.offline : tr.online}`);
                       onRefresh();
                     }}
                   >
-                    {selectedNode.enabled ? "Power Off" : "Power On"}
+                    {selectedNode.enabled ? tr.powerOff : tr.powerOn}
                   </button>
                 </div>
 
                 {selNodeMetric && (
                   <div className="kpi-grid">
                     <div className="kpi-cell">
-                      <div className="kpi-label">TX / RX / FWD</div>
+                      <div className="kpi-label">{tr.txRxFwd}</div>
                       <div className="kpi-value mono" style={{ fontSize: 12.5 }}>
                         {selNodeMetric.packets_tx} / {selNodeMetric.packets_rx} / {selNodeMetric.packets_forwarded}
                       </div>
                     </div>
                     <div className="kpi-cell">
-                      <div className="kpi-label">Drops / CPU</div>
+                      <div className="kpi-label">{tr.dropsCpu}</div>
                       <div className="kpi-value mono" style={{ fontSize: 12.5, color: selNodeMetric.packets_dropped > 0 ? "var(--err)" : "var(--text)" }}>
                         {selNodeMetric.packets_dropped} · {selNodeMetric.estimated_cpu_percent.toFixed(1)}%
                       </div>
@@ -220,7 +222,7 @@ export const RightPanels: React.FC<Props> = ({
                 )}
 
                 <div className="sec-hdr">
-                  <span>Interfaces ({selectedNode.interfaces.length})</span>
+                  <span>{tr.interfaces} ({selectedNode.interfaces.length})</span>
                   <button
                     className="btn"
                     style={{ padding: "1px 6px", fontSize: 10.5 }}
@@ -232,7 +234,7 @@ export const RightPanels: React.FC<Props> = ({
                       onRefresh();
                     }}
                   >
-                    + Add
+                    + {tr.add}
                   </button>
                 </div>
                 {selectedNode.interfaces.map((iface, idx) => (
@@ -262,7 +264,7 @@ export const RightPanels: React.FC<Props> = ({
                   </div>
                 ))}
 
-                <div className="sec-hdr"><span>Static Routes ({selectedNode.routes.length})</span></div>
+                <div className="sec-hdr"><span>{tr.staticRoutes} ({selectedNode.routes.length})</span></div>
                 {selectedNode.routes.map((r, i) => (
                   <div key={i} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, padding: "3px 0", borderBottom: "1px solid var(--border)" }}>
                     <span>{r.destination} via {r.gateway ?? "direct"} (m:{r.metric})</span>
@@ -291,11 +293,11 @@ export const RightPanels: React.FC<Props> = ({
                       onRefresh();
                     }}
                   >
-                    Add
+                    {tr.add}
                   </button>
                 </div>
 
-                <div className="sec-hdr"><span>Firewall Rules ({selectedNode.firewall_rules.length})</span></div>
+                <div className="sec-hdr"><span>{tr.firewallRules} ({selectedNode.firewall_rules.length})</span></div>
                 {selectedNode.firewall_rules.map((r) => (
                   <div key={r.id} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, padding: "4px 0", borderBottom: "1px solid var(--border)" }}>
                     <span>
@@ -343,18 +345,18 @@ export const RightPanels: React.FC<Props> = ({
                       onRefresh();
                     }}
                   >
-                    Add
+                    {tr.add}
                   </button>
                 </div>
 
                 {selectedNode.services.length > 0 && (
                   <>
-                    <div className="sec-hdr"><span>Services ({selectedNode.services.length})</span></div>
+                    <div className="sec-hdr"><span>{tr.services} ({selectedNode.services.length})</span></div>
                     {selectedNode.services.map((svc, idx) => (
                       <div key={idx} className="mono" style={{ display: "flex", justifyContent: "space-between", padding: "4px 6px", background: "var(--bg-surface)", borderRadius: 4, marginBottom: 4, fontSize: 11 }}>
                         <span>{String(svc.kind).toUpperCase()} {svc.port ? `:${svc.port}` : svc.listen_port ? `:${svc.listen_port}` : ""}</span>
                         <span className={`pill ${svc.running !== false ? "ok" : "err"}`}>
-                          {svc.running !== false ? "RUNNING" : "STOPPED"}
+                          {svc.running !== false ? tr.running : tr.stopped}
                         </span>
                       </div>
                     ))}
@@ -365,7 +367,7 @@ export const RightPanels: React.FC<Props> = ({
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                   <strong className="mono" style={{ fontSize: 13 }}>{selectedLink.id}</strong>
-                  <span className={`pill ${linkDraft.up ? "ok" : "err"}`}>{linkDraft.up ? "LINK UP" : "LINK DOWN"}</span>
+                  <span className={`pill ${linkDraft.up ? "ok" : "err"}`}>{linkDraft.up ? tr.linkUp : tr.linkDown}</span>
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)", marginBottom: 10 }}>
                   {selectedLink.source} ⇄ {selectedLink.target}
@@ -374,11 +376,11 @@ export const RightPanels: React.FC<Props> = ({
                 {selLinkMetric && (
                   <div className="kpi-grid">
                     <div className="kpi-cell">
-                      <div className="kpi-label">TX Packets</div>
+                      <div className="kpi-label">{tr.txPackets}</div>
                       <div className="kpi-value mono">{selLinkMetric.packets_transmitted}</div>
                     </div>
                     <div className="kpi-cell">
-                      <div className="kpi-label">Loss / Q / MTU Drops</div>
+                      <div className="kpi-label">{tr.lossQueueMtu}</div>
                       <div className="kpi-value mono" style={{ fontSize: 12.5 }}>
                         {selLinkMetric.packets_dropped_loss} / {selLinkMetric.packets_dropped_queue} / {selLinkMetric.packets_dropped_mtu}
                       </div>
@@ -386,7 +388,7 @@ export const RightPanels: React.FC<Props> = ({
                   </div>
                 )}
 
-                <div className="sec-hdr"><span>Quick Network Condition Presets</span></div>
+                <div className="sec-hdr"><span>{tr.linkPresets}</span></div>
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 }}>
                   {LINK_PRESETS.map((p) => (
                     <button
@@ -409,32 +411,32 @@ export const RightPanels: React.FC<Props> = ({
                   ))}
                 </div>
 
-                <div className="sec-hdr"><span>Live Backend Parameters</span></div>
+                <div className="sec-hdr"><span>{tr.liveParams}</span></div>
                 <div className="kv-row">
-                  <label>Bandwidth</label>
+                  <label>{tr.bandwidth}</label>
                   <input className="inp mono" value={linkDraft.bandwidth} onChange={(e) => setLinkDraft({ ...linkDraft, bandwidth: e.target.value })} />
                 </div>
                 <div className="kv-row">
-                  <label>Latency</label>
+                  <label>{tr.latency}</label>
                   <input className="inp mono" value={linkDraft.latency} onChange={(e) => setLinkDraft({ ...linkDraft, latency: e.target.value })} />
                 </div>
                 <div className="kv-row">
-                  <label>Jitter</label>
+                  <label>{tr.jitter}</label>
                   <input className="inp mono" value={linkDraft.jitter} onChange={(e) => setLinkDraft({ ...linkDraft, jitter: e.target.value })} />
                 </div>
                 <div className="kv-row">
-                  <label>Packet Loss</label>
+                  <label>{tr.packetLoss}</label>
                   <input className="inp mono" value={linkDraft.packet_loss} onChange={(e) => setLinkDraft({ ...linkDraft, packet_loss: e.target.value })} />
                 </div>
                 <div className="kv-row">
-                  <label>MTU (Bytes)</label>
+                  <label>{tr.mtuBytes}</label>
                   <input className="inp mono" type="number" value={linkDraft.mtu} onChange={(e) => setLinkDraft({ ...linkDraft, mtu: Number(e.target.value) })} />
                 </div>
                 <div className="kv-row">
-                  <label>Operational</label>
+                  <label>{tr.operational}</label>
                   <label style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text)" }}>
                     <input type="checkbox" checked={linkDraft.up} onChange={(e) => setLinkDraft({ ...linkDraft, up: e.target.checked })} />
-                    Link Connected (UP)
+                    {tr.linkConnected}
                   </label>
                 </div>
                 <button
@@ -442,21 +444,21 @@ export const RightPanels: React.FC<Props> = ({
                   style={{ width: "100%", justifyContent: "center", marginTop: 8 }}
                   onClick={async () => {
                     await api.patchLink(activeLabId, selectedLink.id, linkDraft);
-                    onStatus(`Applied live conditions to ${selectedLink.id}`);
+                    onStatus(`${selectedLink.id}: ${tr.applyLive}`);
                     onRefresh();
                   }}
                 >
-                  Apply Live To Engine
+                  {tr.applyLive}
                 </button>
               </div>
             ) : (
               <div>
                 <div className="empty-box">
-                  Click any node or link on the schematic canvas to inspect interfaces, routes, firewall rules, and live impairments.
+                  {tr.emptyInspector}
                 </div>
                 {snapshots.length > 0 && activeLabId && (
                   <>
-                    <div className="sec-hdr"><span>Saved Snapshots ({snapshots.length})</span></div>
+                    <div className="sec-hdr"><span>{tr.savedSnapshots} ({snapshots.length})</span></div>
                     {snapshots.map((s) => (
                       <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "5px 7px", background: "var(--bg-surface)", borderRadius: 4, marginBottom: 4 }}>
                         <div>
@@ -469,11 +471,11 @@ export const RightPanels: React.FC<Props> = ({
                           className="btn"
                           onClick={async () => {
                             await api.restoreSnapshot(activeLabId, s.id);
-                            onStatus(`Restored snapshot ${s.id}`);
+                            onStatus(`${tr.restore}: ${s.id}`);
                             onRefresh();
                           }}
                         >
-                          Restore
+                          {tr.restore}
                         </button>
                       </div>
                     ))}
@@ -488,13 +490,13 @@ export const RightPanels: React.FC<Props> = ({
         {rightTab === "doctor" && activeLabId && topology && (
           <div>
             <div className="kv-row">
-              <label>Source Node</label>
+              <label>{tr.sourceNode}</label>
               <select className="inp mono" value={diagSrc} onChange={(e) => onSetDiagSrc(e.target.value)}>
                 {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
               </select>
             </div>
             <div className="kv-row">
-              <label>Destination</label>
+              <label>{tr.destination}</label>
               <select className="inp mono" value={diagDst} onChange={(e) => onSetDiagDst(e.target.value)}>
                 {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
               </select>
@@ -507,7 +509,7 @@ export const RightPanels: React.FC<Props> = ({
                 <option value="udp">UDP</option>
                 <option value="dns">DNS</option>
               </select>
-              <input className="inp mono" placeholder="Dst Port (opt)" value={diagPort} onChange={(e) => setDiagPort(e.target.value)} />
+              <input className="inp mono" placeholder={tr.dstPortOpt} value={diagPort} onChange={(e) => setDiagPort(e.target.value)} />
             </div>
             <button
               className="btn primary"
@@ -529,7 +531,7 @@ export const RightPanels: React.FC<Props> = ({
                 }
               }}
             >
-              {busy ? "Analyzing..." : "Run Deterministic Network Doctor"}
+              {busy ? tr.analyzing : tr.runDoctor}
             </button>
 
             {doctorRes ? (
@@ -539,21 +541,21 @@ export const RightPanels: React.FC<Props> = ({
                     <div className={`finding-card ${doctorRes.connectivity.reachable ? "ok" : "definite"}`}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                         <span className={`pill ${doctorRes.connectivity.reachable ? "ok" : "err"}`}>
-                          {doctorRes.connectivity.reachable ? "REACHABLE" : "UNREACHABLE"}
+                          {doctorRes.connectivity.reachable ? tr.reachable : tr.unreachable}
                         </span>
                         <span className="mono" style={{ fontSize: 10.5, color: "var(--text-dim)" }}>
-                          Alt paths: {doctorRes.connectivity.alternate_paths.length}
+                          {tr.altPaths}: {doctorRes.connectivity.alternate_paths.length}
                         </span>
                       </div>
                       <div style={{ fontSize: 12, lineHeight: 1.45 }}>{doctorRes.connectivity.answer_summary}</div>
                       {doctorRes.connectivity.throughput_bottleneck && (
                         <div className="mono" style={{ fontSize: 10.5, color: "var(--accent)", marginTop: 5 }}>
-                          Bottleneck: {doctorRes.connectivity.throughput_bottleneck}
+                          {tr.bottleneck}: {doctorRes.connectivity.throughput_bottleneck}
                         </div>
                       )}
                     </div>
 
-                    <div className="sec-hdr"><span>Forward Path Trace ({doctorRes.connectivity.forward_trace.hops.length} Hops)</span></div>
+                    <div className="sec-hdr"><span>{tr.forwardPathTrace} ({doctorRes.connectivity.forward_trace.hops.length} {tr.hopsUnit})</span></div>
                     <div className="hop-stepper">
                       {doctorRes.connectivity.forward_trace.hops.map((h) => (
                         <div key={h.step} className={`hop-row mono ${h.action.startsWith("dropped") ? "drop" : ""}`}>
@@ -570,32 +572,32 @@ export const RightPanels: React.FC<Props> = ({
                 )}
 
                 <div className="sec-hdr">
-                  <span>Diagnostic Findings</span>
+                  <span>{tr.diagnosticFindings}</span>
                   <span className="mono">
-                    {doctorRes.audit.definite_issues} Def · {doctorRes.audit.probable_issues} Prob
+                    {doctorRes.audit.definite_issues} {tr.definiteShort} · {doctorRes.audit.probable_issues} {tr.probableShort}
                   </span>
                 </div>
                 {[...(doctorRes.connectivity?.findings ?? []), ...doctorRes.audit.findings].length === 0 ? (
-                  <div className="finding-card ok">No definite or probable network issues detected in this lab.</div>
+                  <div className="finding-card ok">{tr.noIssuesFound}</div>
                 ) : (
                   [...(doctorRes.connectivity?.findings ?? []), ...doctorRes.audit.findings].map((f, idx) => (
                     <div key={idx} className={`finding-card ${f.certainty === "definite" ? "definite" : ""}`}>
                       <div style={{ display: "flex", gap: 5, alignItems: "center", marginBottom: 4, flexWrap: "wrap" }}>
                         <span className={`pill ${f.certainty === "definite" ? "err" : "warn"}`}>
-                          {f.certainty.toUpperCase()}
+                          {f.certainty === "definite" ? tr.definiteShort : tr.probableShort}
                         </span>
                         <span className="pill mono">{f.kind}</span>
                         {f.blocking_rule_id && <span className="pill err mono">rule:{f.blocking_rule_id}</span>}
                       </div>
                       <div style={{ fontWeight: 600, marginBottom: 4 }}>{f.summary}</div>
-                      <div style={{ fontSize: 11, color: "var(--ok)" }}>Fix: {f.remediation}</div>
+                      <div style={{ fontSize: 11, color: "var(--ok)" }}>{tr.fixLabel}: {f.remediation}</div>
                     </div>
                   ))
                 )}
                 {(doctorRes.plugin_findings?.length ?? 0) > 0 && (
                   <>
                     <div className="sec-hdr">
-                      <span>Plugin Diagnostics ({doctorRes.plugin_findings?.length})</span>
+                      <span>{tr.pluginDiagnostics} ({doctorRes.plugin_findings?.length})</span>
                     </div>
                     {doctorRes.plugin_findings?.map((pf, idx) => (
                       <div key={idx} className="finding-card">
@@ -611,7 +613,7 @@ export const RightPanels: React.FC<Props> = ({
               </>
             ) : (
               <div className="empty-box">
-                LLM-free diagnostic engine inspects routes, firewall chains, MTU, link loss, and graph reachability.
+                {tr.emptyDoctor}
               </div>
             )}
           </div>
@@ -621,19 +623,19 @@ export const RightPanels: React.FC<Props> = ({
         {rightTab === "bench" && activeLabId && topology && (
           <div>
             <div className="kv-row">
-              <label>Source</label>
+              <label>{tr.source}</label>
               <select className="inp mono" value={diagSrc} onChange={(e) => onSetDiagSrc(e.target.value)}>
                 {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
               </select>
             </div>
             <div className="kv-row">
-              <label>Target</label>
+              <label>{tr.target}</label>
               <select className="inp mono" value={diagDst} onChange={(e) => onSetDiagDst(e.target.value)}>
                 {topology.nodes.map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
               </select>
             </div>
             <div className="kv-row">
-              <label>Iterations</label>
+              <label>{tr.iterations}</label>
               <input className="inp mono" type="number" min={5} max={200} value={benchIters} onChange={(e) => setBenchIters(Number(e.target.value))} />
             </div>
             <button
@@ -658,38 +660,38 @@ export const RightPanels: React.FC<Props> = ({
                 }
               }}
             >
-              {busy ? "Benchmarking..." : `Execute Benchmark (${benchIters} Probes)`}
+              {busy ? tr.benchmarking : `${tr.executeBenchmark} (${benchIters} ${tr.probesUnit})`}
             </button>
 
             {latestBench ? (
               <>
                 <div className="kpi-grid">
                   <div className="kpi-cell">
-                    <div className="kpi-label">TCP Throughput</div>
+                    <div className="kpi-label">{tr.tcpThroughput}</div>
                     <div className="kpi-value mono" style={{ color: "var(--accent)" }}>
                       {latestBench.tcp_throughput_mbps.toFixed(1)} <span style={{ fontSize: 10 }}>Mbps</span>
                     </div>
                   </div>
                   <div className="kpi-cell">
-                    <div className="kpi-label">UDP Throughput</div>
+                    <div className="kpi-label">{tr.udpThroughput}</div>
                     <div className="kpi-value mono" style={{ color: "var(--ok)" }}>
                       {latestBench.udp_throughput_mbps.toFixed(1)} <span style={{ fontSize: 10 }}>Mbps</span>
                     </div>
                   </div>
                   <div className="kpi-cell">
-                    <div className="kpi-label">Packet Loss</div>
+                    <div className="kpi-label">{tr.packetLoss}</div>
                     <div className="kpi-value mono" style={{ color: latestBench.packet_loss_percent > 0 ? "var(--err)" : "var(--ok)" }}>
                       {latestBench.packet_loss_percent.toFixed(2)}%
                     </div>
                   </div>
                   <div className="kpi-cell">
-                    <div className="kpi-label">Jitter Mean</div>
+                    <div className="kpi-label">{tr.jitterMean}</div>
                     <div className="kpi-value mono">{latestBench.jitter_ms.mean.toFixed(2)} ms</div>
                   </div>
                 </div>
 
                 {/* CALIBRATED SVG LATENCY PERCENTILE CHART */}
-                <div className="sec-hdr"><span>RTT Distribution (ms)</span></div>
+                <div className="sec-hdr"><span>{tr.rttDistribution}</span></div>
                 <svg width="100%" height="122" viewBox="0 0 330 122" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 4 }}>
                   {(() => {
                     const stats = [
@@ -719,16 +721,16 @@ export const RightPanels: React.FC<Props> = ({
 
                 {latestBench.bottleneck_link && (
                   <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 6 }}>
-                    Bottleneck link: <strong style={{ color: "var(--text)" }}>{latestBench.bottleneck_link}</strong>
+                    {tr.bottleneckLink}: <strong style={{ color: "var(--text)" }}>{latestBench.bottleneck_link}</strong>
                   </div>
                 )}
 
                 {benchComparison && (
                   <div className="finding-card" style={{ marginTop: 8 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                      <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>vs Previous Run</span>
+                      <span style={{ fontSize: 11, fontWeight: 700 }}>{tr.vsPreviousRun}</span>
                       <span className={`pill ${benchComparison.regression_detected ? "err" : "ok"}`}>
-                        {benchComparison.regression_detected ? "REGRESSION" : "STABLE"}
+                        {benchComparison.regression_detected ? tr.regression : tr.stable}
                       </span>
                     </div>
                     <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
@@ -741,7 +743,7 @@ export const RightPanels: React.FC<Props> = ({
                 )}
               </>
             ) : (
-              <div className="empty-box">No measured runs yet. Click Execute Benchmark to gather real RTT percentiles and throughput.</div>
+              <div className="empty-box">{tr.emptyBenchmark}</div>
             )}
           </div>
         )}
@@ -749,7 +751,7 @@ export const RightPanels: React.FC<Props> = ({
         {/* TAB 4: VISUAL CHAOS ENGINEERING RUNNER */}
         {rightTab === "chaos" && activeLabId && (
           <div>
-            <div className="sec-hdr"><span>Declarative Chaos Scenario (YAML)</span></div>
+            <div className="sec-hdr"><span>{tr.chaosScenarioLabel}</span></div>
             <textarea
               className="inp mono"
               style={{ width: "100%", height: 155, fontSize: 11, resize: "vertical" }}
@@ -765,14 +767,14 @@ export const RightPanels: React.FC<Props> = ({
                 try {
                   const res = await api.chaos(activeLabId, chaosYaml);
                   setChaosRes(res);
-                  onStatus(`Chaos '${res.scenario_name}' finished (${res.availability_percent.toFixed(1)}% availability)`);
+                  onStatus(`${res.scenario_name}: ${res.availability_percent.toFixed(1)}%`);
                   onRefresh();
                 } finally {
                   setBusy(false);
                 }
               }}
             >
-              {busy ? "Running Fault Schedule..." : "Run Chaos Scenario"}
+              {busy ? tr.runningChaos : tr.runChaos}
             </button>
 
             {chaosRes ? (
@@ -780,14 +782,14 @@ export const RightPanels: React.FC<Props> = ({
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                   <strong className="mono">{chaosRes.scenario_name}</strong>
                   <span className={`pill ${chaosRes.passed ? "ok" : "err"}`}>
-                    {chaosRes.passed ? "ASSERTIONS PASSED" : "ASSERTION FAILED"}
+                    {chaosRes.passed ? tr.assertionsPassed : tr.assertionFailed}
                   </span>
                 </div>
 
                 {/* Availability Bar */}
                 <div style={{ marginBottom: 8 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginBottom: 3 }}>
-                    <span>Availability</span>
+                    <span>{tr.availability}</span>
                     <span className="mono">{chaosRes.availability_percent.toFixed(2)}%</span>
                   </div>
                   <div style={{ height: 8, background: "var(--bg-surface)", borderRadius: 3, overflow: "hidden", border: "1px solid var(--border)" }}>
@@ -803,13 +805,13 @@ export const RightPanels: React.FC<Props> = ({
 
                 <div className="kpi-grid">
                   <div className="kpi-cell">
-                    <div className="kpi-label">Downtime / Recovery</div>
+                    <div className="kpi-label">{tr.downtimeRecovery}</div>
                     <div className="kpi-value mono" style={{ fontSize: 12.5 }}>
                       {chaosRes.downtime_secs.toFixed(1)}s / {chaosRes.recovery_time_secs.toFixed(1)}s
                     </div>
                   </div>
                   <div className="kpi-cell">
-                    <div className="kpi-label">Peak RTT / Probes</div>
+                    <div className="kpi-label">{tr.peakRttProbes}</div>
                     <div className="kpi-value mono" style={{ fontSize: 12.5 }}>
                       {chaosRes.peak_rtt_ms.toFixed(1)}ms · {chaosRes.successful_requests}/{chaosRes.successful_requests + chaosRes.failed_requests}
                     </div>
@@ -817,7 +819,7 @@ export const RightPanels: React.FC<Props> = ({
                 </div>
 
                 {/* Visual Probe Timeline */}
-                <div className="sec-hdr"><span>Probe Timeline</span></div>
+                <div className="sec-hdr"><span>{tr.probeTimeline}</span></div>
                 <div style={{ display: "flex", gap: 3, alignItems: "flex-end", height: 42, padding: "4px 6px", background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 4 }}>
                   {chaosRes.timeline
                     .filter((t) => t.kind === "probe")
@@ -849,7 +851,7 @@ export const RightPanels: React.FC<Props> = ({
                 )}
               </>
             ) : (
-              <div className="empty-box">Execute a scheduled fault scenario to visualize downtime, RTT spikes, and recovery assertions.</div>
+              <div className="empty-box">{tr.emptyChaos}</div>
             )}
           </div>
         )}

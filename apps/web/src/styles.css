@@ -61,9 +61,17 @@ html, body, #root {
   overflow: hidden;
   background: var(--bg-chrome);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: "Vazirmatn", "IRANSans", "Segoe UI", Tahoma, -apple-system, BlinkMacSystemFont, "Inter", Roboto, sans-serif;
   font-size: 12.5px;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Keep technical identifiers, terminals, IPs, hex dumps, and SVG schematic coordinates LTR even in RTL locales */
+.mono,
+.terminal-screen,
+.canvas-stage svg {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .mono {
@@ -131,9 +139,45 @@ html, body, #root {
   color: var(--text);
   cursor: pointer;
   font-size: 12px;
-  text-align: left;
+  text-align: start;
   text-decoration: none;
 }
+[dir="rtl"] .popover-menu {
+  right: auto;
+  left: 0;
+}
+[dir="rtl"] .popover-menu.left-align {
+  left: auto;
+  right: 0;
+}
+[dir="rtl"] .brand-mark {
+  padding-right: 0;
+  padding-left: 10px;
+  margin-right: 0;
+  margin-left: 2px;
+  border-right: none;
+  border-left: 1px solid var(--border);
+}
+[dir="rtl"] .sidebar-left {
+  border-right: none;
+  border-left: 1px solid var(--border);
+}
+[dir="rtl"] .sidebar-right {
+  border-left: none;
+  border-right: 1px solid var(--border);
+}
+[dir="rtl"] .palette-row-code {
+  margin-left: 0;
+  margin-right: auto;
+}
+[dir="rtl"] .finding-card {
+  border-left: 1px solid var(--border);
+  border-right: 3px solid var(--warn);
+}
+[dir="rtl"] .finding-card.definite { border-right-color: var(--err); }
+[dir="rtl"] .finding-card.ok { border-right-color: var(--ok); }
+[dir="rtl"] table.grid-table th { text-align: right; }
+[dir="rtl"] table.grid-table.mono th { text-align: left; }
 .popover-item:hover {
   background: var(--bg-surface-hover);
 }

@@ -8,17 +8,9 @@ import {
   SimMetrics,
   TopologySpec,
 } from "../api";
+import { useI18n } from "../i18n";
 
 export type BottomTab = "terminal" | "packets" | "yaml" | "events";
-
-const FILTER_CHIPS = [
-  { label: "All", expr: "" },
-  { label: "HTTP", expr: "protocol == HTTP" },
-  { label: "DNS", expr: "protocol == DNS" },
-  { label: "ICMP", expr: "protocol == ICMP" },
-  { label: "TCP", expr: "protocol == TCP" },
-  { label: "> 512B", expr: "packet.size > 512" },
-];
 
 interface Props {
   activeLabId: string | null;
@@ -61,6 +53,7 @@ export const BottomDock: React.FC<Props> = ({
   onRefresh,
   onStatus,
 }) => {
+  const { tr } = useI18n();
   // Multi-node per-node terminal scrollbacks
   const [termBuffers, setTermBuffers] = useState<Record<string, string>>({});
   const [termInput, setTermInput] = useState("");
@@ -118,23 +111,32 @@ export const BottomDock: React.FC<Props> = ({
     }
   };
 
+  const FILTER_CHIPS = [
+    { label: tr.filterAll, expr: "" },
+    { label: "HTTP", expr: "protocol == HTTP" },
+    { label: "DNS", expr: "protocol == DNS" },
+    { label: "ICMP", expr: "protocol == ICMP" },
+    { label: "TCP", expr: "protocol == TCP" },
+    { label: "> 512B", expr: "packet.size > 512" },
+  ];
+
   return (
     <section className="bottom-dock">
       <div className="tabs-bar">
         <button className={`tab-btn ${!collapsed && bottomTab === "terminal" ? "active" : ""}`} onClick={() => selectOrExpandTab("terminal")}>
-          Console
+          {tr.tabConsole}
         </button>
         <button className={`tab-btn ${!collapsed && bottomTab === "packets" ? "active" : ""}`} onClick={() => selectOrExpandTab("packets")}>
-          Packets ({packets.length})
+          {tr.tabPackets} ({packets.length})
         </button>
         <button className={`tab-btn ${!collapsed && bottomTab === "yaml" ? "active" : ""}`} onClick={() => selectOrExpandTab("yaml")}>
-          YAML
+          {tr.tabYaml}
         </button>
         <button className={`tab-btn ${!collapsed && bottomTab === "events" ? "active" : ""}`} onClick={() => selectOrExpandTab("events")}>
-          Events ({events.length})
+          {tr.tabEvents} ({events.length})
         </button>
 
-        <div className="mono" style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", fontSize: 11, color: "var(--text-dim)" }}>
+        <div className="mono" style={{ marginInlineStart: "auto", display: "flex", gap: 8, alignItems: "center", fontSize: 11, color: "var(--text-dim)" }}>
           <span style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {statusMessage}
           </span>
@@ -148,7 +150,7 @@ export const BottomDock: React.FC<Props> = ({
             className="btn ghost"
             style={{ padding: "2px 6px", fontSize: 11 }}
             onClick={onToggleCollapse}
-            title={collapsed ? "Expand drawer (`)" : "Minimize drawer (`)"}
+            title={tr.toggleDock}
           >
             {collapsed ? "▴" : "▾"}
           </button>
@@ -166,7 +168,7 @@ export const BottomDock: React.FC<Props> = ({
               }}
               style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}
             >
-              <span className="pill accent mono">ISOLATED SIM CONSOLE</span>
+              <span className="pill accent">{tr.isolatedSimConsole}</span>
               <select className="inp mono" value={termNodeId} onChange={(e) => onSetTermNodeId(e.target.value)}>
                 {topology?.nodes.map((n) => (
                   <option key={n.id} value={n.id}>
@@ -177,7 +179,7 @@ export const BottomDock: React.FC<Props> = ({
               <input
                 className="inp mono"
                 style={{ flex: 1, minWidth: 220 }}
-                placeholder="ping | mtr | iperf3 -c <host> | nc -zv <host> 80 | tcpdump | ip addr/link/route | bridge fdb | conntrack | curl -i | dig | help"
+                placeholder={tr.consolePlaceholder}
                 value={termInput}
                 onChange={(e) => setTermInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -192,7 +194,7 @@ export const BottomDock: React.FC<Props> = ({
                   }
                 }}
               />
-              <button className="btn primary" type="submit">Run</button>
+              <button className="btn primary" type="submit">{tr.runCmd}</button>
               <div className="btn-group">
                 {["ip addr", "ip route", "tcpdump -c 10", "conntrack", "help"].map((q) => (
                   <button key={q} type="button" onClick={() => runCmd(q)}>{q}</button>
@@ -203,12 +205,11 @@ export const BottomDock: React.FC<Props> = ({
                 type="button"
                 onClick={() => setTermBuffers((p) => ({ ...p, [termNodeId]: "" }))}
               >
-                Clear
+                {tr.clear}
               </button>
             </form>
             <div className="terminal-screen mono">
-              {termBuffers[termNodeId] ||
-                `[${termNodeId || "no-node"}] Ready. Simulated network console is strictly isolated from host OS shell. Type 'help' to list commands.`}
+              {termBuffers[termNodeId] || `[${termNodeId || "no-node"}] ${tr.consoleReadyMsg}`}
             </div>
           </div>
         )}
@@ -226,7 +227,7 @@ export const BottomDock: React.FC<Props> = ({
                   onChange={(e) => onSetPacketFilter(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter") onRefresh(); }}
                 />
-                <button className="btn primary" onClick={onRefresh}>Filter</button>
+                <button className="btn primary" onClick={onRefresh}>{tr.filterBtn}</button>
                 <div className="btn-group">
                   {FILTER_CHIPS.map((c) => (
                     <button
@@ -240,10 +241,10 @@ export const BottomDock: React.FC<Props> = ({
                     </button>
                   ))}
                 </div>
-                <button className="btn ok" onClick={() => api.startCapture(activeLabId).then(onRefresh)}>Rec</button>
-                <button className="btn danger" onClick={() => api.stopCapture(activeLabId).then(onRefresh)}>Stop</button>
-                <label className="btn" style={{ cursor: "pointer" }} title="Import .pcap or .pcapng capture file">
-                  Import
+                <button className="btn ok" onClick={() => api.startCapture(activeLabId).then(onRefresh)}>{tr.rec}</button>
+                <button className="btn danger" onClick={() => api.stopCapture(activeLabId).then(onRefresh)}>{tr.stop}</button>
+                <label className="btn" style={{ cursor: "pointer" }} title={tr.importBtn}>
+                  {tr.importBtn}
                   <input
                     type="file"
                     accept=".pcap,.pcapng,.cap"
@@ -253,10 +254,10 @@ export const BottomDock: React.FC<Props> = ({
                       if (!f) return;
                       try {
                         const res = await api.importPackets(activeLabId, f);
-                        onStatus(`Imported ${res.imported} packets (${res.format}) from ${f.name}`);
+                        onStatus(`${tr.importBtn}: ${res.imported} (${res.format})`);
                         onRefresh();
                       } catch (err) {
-                        onStatus(`Import failed: ${String(err)}`);
+                        onStatus(String(err));
                       }
                       e.target.value = "";
                     }}
@@ -273,18 +274,18 @@ export const BottomDock: React.FC<Props> = ({
                     <span key={k} className={`proto-tag proto-${k}`}>{k}: {v}</span>
                   ))}
                   {(packetStats.tcp_streams?.length ?? 0) > 0 && (
-                    <span className="pill">TCP Streams: {packetStats.tcp_streams?.length}</span>
+                    <span className="pill">{tr.tcpStreams}: {packetStats.tcp_streams?.length}</span>
                   )}
                   {(packetStats.dns_transactions?.length ?? 0) > 0 && (
-                    <span className="pill">DNS Tx: {packetStats.dns_transactions?.length}</span>
+                    <span className="pill">{tr.dnsTx}: {packetStats.dns_transactions?.length}</span>
                   )}
                   {(packetStats.plugin_annotations?.length ?? 0) > 0 && (
                     <span className="pill accent">
-                      Plugins: {packetStats.plugin_annotations?.length} notes
+                      {tr.pluginNotes}: {packetStats.plugin_annotations?.length}
                     </span>
                   )}
                   {packetStats.dropped_backpressure > 0 && (
-                    <span className="pill warn">Backpressure Drops: {packetStats.dropped_backpressure}</span>
+                    <span className="pill warn">{tr.backpressureDrops}: {packetStats.dropped_backpressure}</span>
                   )}
                 </div>
               )}
@@ -292,20 +293,20 @@ export const BottomDock: React.FC<Props> = ({
               <div style={{ flex: 1, overflow: "auto", border: "1px solid var(--border)", borderRadius: 4 }}>
                 {packets.length === 0 ? (
                   <div className="empty-box" style={{ border: "none" }}>
-                    No captured packets match filter. Send a packet trace, ping, or HTTP request to inspect live binary frames.
+                    {tr.emptyPackets}
                   </div>
                 ) : (
                   <table className="grid-table mono">
                     <thead>
                       <tr>
                         <th>#</th>
-                        <th>Time(ms)</th>
-                        <th>Tap</th>
-                        <th>Proto</th>
-                        <th>Source</th>
-                        <th>Destination</th>
-                        <th>Len</th>
-                        <th>Info</th>
+                        <th>{tr.colTimeMs}</th>
+                        <th>{tr.colTap}</th>
+                        <th>{tr.colProto}</th>
+                        <th>{tr.colSource}</th>
+                        <th>{tr.colDest}</th>
+                        <th>{tr.colLen}</th>
+                        <th>{tr.colInfo}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -335,10 +336,10 @@ export const BottomDock: React.FC<Props> = ({
               {selectedPacket ? (
                 <>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
-                    <strong className="mono">Frame #{selectedPacket.id}</strong>
+                    <strong className="mono">{tr.frameLabel} #{selectedPacket.id}</strong>
                     <span className={`proto-tag proto-${selectedPacket.protocol}`}>{selectedPacket.protocol}</span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-dim)" }}>{selectedPacket.size} bytes</span>
-                    {selectedPacket.encrypted && <span className="pill warn">ENCRYPTED</span>}
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-dim)" }}>{selectedPacket.size} {tr.bytesUnit}</span>
+                    {selectedPacket.encrypted && <span className="pill warn">{tr.encrypted}</span>}
                   </div>
                   {selectedPacket.layers.map((layer, idx) => (
                     <details key={idx} open={idx >= selectedPacket.layers.length - 2} style={{ marginBottom: 4 }}>
@@ -354,11 +355,11 @@ export const BottomDock: React.FC<Props> = ({
                       </div>
                     </details>
                   ))}
-                  <div className="sec-hdr"><span>Raw Hexadecimal & ASCII</span></div>
+                  <div className="sec-hdr"><span>{tr.rawHexAscii}</span></div>
                   <pre className="mono" style={{ fontSize: 10.5, margin: 0, lineHeight: 1.4 }}>{formatHexDump(selectedPacket.raw)}</pre>
                 </>
               ) : (
-                <div className="empty-box">Select a captured frame row to inspect its protocol header tree and raw hexadecimal dump.</div>
+                <div className="empty-box">{tr.selectPacketHint}</div>
               )}
             </div>
           </div>
@@ -375,21 +376,21 @@ export const BottomDock: React.FC<Props> = ({
                   try {
                     await api.applyTopologyYaml(activeLabId, yamlDraft);
                     setYamlError(null);
-                    onStatus("Applied YAML manifest to live engine");
+                    onStatus(tr.applyYamlLive);
                     onRefresh();
                   } catch (e) {
                     setYamlError(String(e));
                   }
                 }}
               >
-                Apply YAML Live
+                {tr.applyYamlLive}
               </button>
               <a
                 className="btn"
                 href={`data:text/yaml;charset=utf-8,${encodeURIComponent(yamlDraft)}`}
                 download={`${topology?.project.name ?? "network"}.yaml`}
               >
-                Download .yaml
+                {tr.downloadYaml}
               </a>
               {yamlError && <span className="pill err">{yamlError}</span>}
             </div>
@@ -407,11 +408,11 @@ export const BottomDock: React.FC<Props> = ({
           <div style={{ display: "grid", gridTemplateColumns: "1.45fr 1fr", gap: 10, height: "100%" }}>
             <div style={{ overflow: "auto", border: "1px solid var(--border)", borderRadius: 4 }}>
               {events.length === 0 ? (
-                <div className="empty-box" style={{ border: "none" }}>No simulation events recorded yet.</div>
+                <div className="empty-box" style={{ border: "none" }}>{tr.emptyEvents}</div>
               ) : (
                 <table className="grid-table mono">
                   <thead>
-                    <tr><th>Seq</th><th>Clock(ms)</th><th>Category</th><th>Message</th></tr>
+                    <tr><th>{tr.colSeq}</th><th>{tr.colClockMs}</th><th>{tr.colCategory}</th><th>{tr.colMessage}</th></tr>
                   </thead>
                   <tbody>
                     {events.slice().reverse().map((ev) => (
@@ -427,10 +428,10 @@ export const BottomDock: React.FC<Props> = ({
               )}
             </div>
 
-            <div style={{ borderLeft: "1px solid var(--border)", paddingLeft: 10 }}>
-              <div className="sec-hdr" style={{ marginTop: 0 }}><span>Live WebSocket Link Latency (ms)</span></div>
+            <div style={{ borderInlineStart: "1px solid var(--border)", paddingInlineStart: 10 }}>
+              <div className="sec-hdr" style={{ marginTop: 0 }}><span>{tr.liveWsLatency}</span></div>
               {latencySeries.length < 2 ? (
-                <div className="empty-box">No live samples yet — send packets or run a benchmark to populate real telemetry.</div>
+                <div className="empty-box">{tr.emptyLatency}</div>
               ) : (
                 <svg width="100%" height="148" viewBox="0 0 340 148" style={{ background: "var(--bg-surface)", border: "1px solid var(--border)", borderRadius: 4 }}>
                   {(() => {

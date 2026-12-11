@@ -21,43 +21,49 @@ import { DeviceGlyph } from "./components/DeviceGlyph";
 import { McpConnectModal } from "./components/McpConnectModal";
 import { RightPanels, RightTab } from "./components/RightPanels";
 import { CanvasTool, OverlayMode, TopologyCanvas } from "./components/TopologyCanvas";
+import { LOCALES, Translations, useI18n } from "./i18n";
 
-const PALETTE_GROUPS = [
+const PALETTE_GROUPS: Array<{
+  titleKey: keyof Translations;
+  items: Array<{ type: string; labelKey: keyof Translations; code: string }>;
+}> = [
   {
-    title: "Endpoints",
+    titleKey: "grpEndpoints",
     items: [
-      { type: "computer", label: "Workstation", code: "PC" },
-      { type: "server", label: "Server", code: "SRV" },
-      { type: "web_server", label: "Web Server", code: "WEB" },
-      { type: "database_server", label: "Database", code: "DB" },
-      { type: "iot_device", label: "IoT Node", code: "IOT" },
-      { type: "container", label: "Container", code: "CTR" },
+      { type: "computer", labelKey: "devComputer", code: "PC" },
+      { type: "server", labelKey: "devServer", code: "SRV" },
+      { type: "web_server", labelKey: "devWebServer", code: "WEB" },
+      { type: "database_server", labelKey: "devDatabase", code: "DB" },
+      { type: "iot_device", labelKey: "devIot", code: "IOT" },
+      { type: "container", labelKey: "devContainer", code: "CTR" },
     ],
   },
   {
-    title: "Switching & Routing",
+    titleKey: "grpRouting",
     items: [
-      { type: "router", label: "Router", code: "RTR" },
-      { type: "switch", label: "L2 Switch", code: "SW" },
-      { type: "layer3_switch", label: "L3 Switch", code: "L3S" },
-      { type: "load_balancer", label: "Load Balancer", code: "LB" },
-      { type: "internet_simulator", label: "Internet Sim", code: "WAN" },
+      { type: "router", labelKey: "devRouter", code: "RTR" },
+      { type: "switch", labelKey: "devSwitch", code: "SW" },
+      { type: "layer3_switch", labelKey: "devLayer3Switch", code: "L3S" },
+      { type: "load_balancer", labelKey: "devLoadBalancer", code: "LB" },
+      { type: "internet_simulator", labelKey: "devInternetSim", code: "WAN" },
     ],
   },
   {
-    title: "Security & Core Services",
+    titleKey: "grpServices",
     items: [
-      { type: "firewall", label: "Firewall", code: "FW" },
-      { type: "dns_server", label: "DNS Server", code: "DNS" },
-      { type: "dhcp_server", label: "DHCP Server", code: "DHCP" },
-      { type: "vpn_gateway", label: "VPN Gateway", code: "VPN" },
-      { type: "proxy_server", label: "Proxy Server", code: "PRX" },
-      { type: "custom", label: "Custom Node", code: "CUS" },
+      { type: "firewall", labelKey: "devFirewall", code: "FW" },
+      { type: "dns_server", labelKey: "devDns", code: "DNS" },
+      { type: "dhcp_server", labelKey: "devDhcp", code: "DHCP" },
+      { type: "vpn_gateway", labelKey: "devVpn", code: "VPN" },
+      { type: "proxy_server", labelKey: "devProxy", code: "PRX" },
+      { type: "custom", labelKey: "devCustom", code: "CUS" },
     ],
   },
 ];
 
 export function App() {
+  const { locale, meta, tr, setLocale } = useI18n();
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [labs, setLabs] = useState<LabInfo[]>([]);
   const [templates, setTemplates] = useState<TemplateSummary[]>([]);
@@ -338,6 +344,7 @@ export function App() {
         setTool("select");
         setNewMenuOpen(false);
         setMoreMenuOpen(false);
+        setLangMenuOpen(false);
       } else if (e.key === "[") {
         setShowLeft((v) => !v);
       } else if (e.key === "]") {
@@ -512,17 +519,19 @@ export function App() {
 
   const filteredPalette = useMemo(() => {
     const q = paletteQuery.trim().toLowerCase();
-    if (!q) return PALETTE_GROUPS;
     return PALETTE_GROUPS.map((g) => ({
-      ...g,
-      items: g.items.filter(
-        (it) =>
-          it.label.toLowerCase().includes(q) ||
-          it.code.toLowerCase().includes(q) ||
-          it.type.toLowerCase().includes(q)
-      ),
+      title: String(tr[g.titleKey]),
+      items: g.items
+        .map((it) => ({ ...it, label: String(tr[it.labelKey]) }))
+        .filter(
+          (it) =>
+            !q ||
+            it.label.toLowerCase().includes(q) ||
+            it.code.toLowerCase().includes(q) ||
+            it.type.toLowerCase().includes(q)
+        ),
     })).filter((g) => g.items.length > 0);
-  }, [paletteQuery]);
+  }, [paletteQuery, tr]);
 
   return (
     <div
@@ -530,6 +539,7 @@ export function App() {
       onClick={() => {
         if (newMenuOpen) setNewMenuOpen(false);
         if (moreMenuOpen) setMoreMenuOpen(false);
+        if (langMenuOpen) setLangMenuOpen(false);
       }}
     >
       {/* MINIMAL SINGLE-ROW HEADER */}
@@ -541,21 +551,21 @@ export function App() {
             <circle cx="16" cy="48" r="5" fill="#38BDF8" />
             <circle cx="48" cy="16" r="5" fill="#F8FAFC" />
           </svg>
-          <span className="brand-title">NERO WIRE</span>
+          <span className="brand-title">{tr.appTitle}</span>
         </div>
 
         {/* Unified Lab Switcher + Clean New/Templates Menu */}
         <select
           className="inp mono"
           style={{ maxWidth: 220 }}
-          aria-label="Active lab"
+          aria-label={tr.selectLab}
           value={activeLabId ?? ""}
           onChange={(e) => {
             setActiveLabId(e.target.value || null);
             setActiveTrace(null);
           }}
         >
-          <option value="">Select lab...</option>
+          <option value="">{tr.selectLab}</option>
           {labs.map((l) => (
             <option key={l.id} value={l.id}>
               {l.name} ({l.state})
@@ -568,10 +578,11 @@ export function App() {
             className="btn"
             onClick={() => {
               setMoreMenuOpen(false);
+              setLangMenuOpen(false);
               setNewMenuOpen((o) => !o);
             }}
           >
-            + New
+            {tr.newBtn}
           </button>
           {newMenuOpen && (
             <div className="popover-menu left-align">
@@ -583,11 +594,11 @@ export function App() {
                   handleCreateBlankLab();
                 }}
               >
-                <span>Blank Simulation Lab</span>
-                <span className="mono" style={{ fontSize: 10, color: "var(--accent)" }}>EMPTY</span>
+                <span>{tr.blankLab}</span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--accent)" }}>{tr.emptyTag}</span>
               </button>
               <div className="popover-divider" />
-              <div className="popover-label">Templates ({templates.length})</div>
+              <div className="popover-label">{tr.templatesLabel} ({templates.length})</div>
               {templates.map((t) => (
                 <button
                   key={t.name}
@@ -617,33 +628,33 @@ export function App() {
                 className={labInfo?.state === "running" ? "active" : ""}
                 onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
               >
-                Run
+                {tr.run}
               </button>
               <button
                 className={labInfo?.state === "paused" ? "active" : ""}
                 onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
               >
-                Pause
+                {tr.pause}
               </button>
               <button onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>
-                Step
+                {tr.step}
               </button>
             </div>
 
             <button className="btn primary" onClick={() => handleTrace()}>
-              Trace
+              {tr.trace}
             </button>
           </>
         )}
 
-        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ marginInlineStart: "auto", display: "flex", alignItems: "center", gap: 6 }}>
           {validation && (
             <span
               className={`pill ${validation.valid ? "ok" : "err"} mono`}
-              title={validation.valid ? "Topology valid" : validation.errors.map((e) => e.message).join("\n")}
+              title={validation.valid ? tr.valid : validation.errors.map((e) => e.message).join("\n")}
             >
               <span className={`led ${validation.valid ? "ok" : "err"}`} />
-              {validation.valid ? "VALID" : `${validation.errors.length} ERR`}
+              {validation.valid ? tr.valid : `${validation.errors.length} ${tr.errSuffix}`}
             </span>
           )}
 
@@ -658,11 +669,47 @@ export function App() {
                 ? { borderColor: "var(--ok)", color: "var(--ok)" }
                 : undefined
             }
-            title="Connect AI coding agents via MCP (Local App or Remote Server)"
+            title={tr.mcpModalTitle}
           >
             <span className={`led ${mcpSessions.length > 0 ? "ok" : "warn"}`} />
-            {mcpSessions.length > 0 ? `MCP · ${mcpSessions.length}` : "MCP"}
+            {mcpSessions.length > 0 ? `${tr.mcpLive} · ${mcpSessions.length}` : tr.mcp}
           </button>
+
+          {/* Compact Multi-Language Switcher */}
+          <div className="topbar-menu-wrap" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="btn ghost mono"
+              onClick={() => {
+                setNewMenuOpen(false);
+                setMoreMenuOpen(false);
+                setLangMenuOpen((o) => !o);
+              }}
+              title={tr.language}
+            >
+              {meta.shortLabel} ▾
+            </button>
+            {langMenuOpen && (
+              <div className="popover-menu" style={{ minWidth: 190 }}>
+                <div className="popover-label">{tr.language}</div>
+                {LOCALES.map((loc) => (
+                  <button
+                    key={loc.code}
+                    className="popover-item"
+                    style={locale === loc.code ? { background: "var(--accent-bg)", color: "var(--accent)" } : undefined}
+                    onClick={() => {
+                      setLocale(loc.code);
+                      setLangMenuOpen(false);
+                    }}
+                  >
+                    <span>{loc.nativeName}</span>
+                    <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>
+                      {loc.shortLabel}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <div className="divider-v" />
 
@@ -670,21 +717,21 @@ export function App() {
           <button
             className={`btn ghost ${showLeft ? "active" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
-            title="Toggle Equipment Rail ([)"
+            title={tr.toggleLeft}
           >
             ◧
           </button>
           <button
             className={`btn ghost ${!dockCollapsed ? "active" : ""}`}
             onClick={() => setDockCollapsed((v) => !v)}
-            title="Toggle Console & Packets (`)"
+            title={tr.toggleDock}
           >
             ⬓
           </button>
           <button
             className={`btn ghost ${showRight ? "active" : ""}`}
             onClick={() => setShowRight((v) => !v)}
-            title="Toggle Inspector (])"
+            title={tr.toggleRight}
           >
             ◨
           </button>
@@ -695,10 +742,11 @@ export function App() {
               className="btn ghost"
               onClick={() => {
                 setNewMenuOpen(false);
+                setLangMenuOpen(false);
                 refreshPlugins();
                 setMoreMenuOpen((o) => !o);
               }}
-              title="Snapshots, Reports, Plugins & Theme"
+              title={`${tr.snapshotCreate} / ${tr.pluginsLabel} / ${tr.appearance}`}
             >
               ⋯
             </button>
@@ -714,11 +762,11 @@ export function App() {
                           activeLabId,
                           `snap-${new Date().toISOString().slice(11, 19)}`
                         );
-                        setStatusMessage(`Captured snapshot ${snap.id}`);
+                        setStatusMessage(`${tr.snapshotCreate}: ${snap.id}`);
                         refreshActiveLab(activeLabId);
                       }}
                     >
-                      <span>Create Snapshot</span>
+                      <span>{tr.snapshotCreate}</span>
                       <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>SAVE</span>
                     </button>
                     <a
@@ -728,7 +776,7 @@ export function App() {
                       rel="noreferrer"
                       onClick={() => setMoreMenuOpen(false)}
                     >
-                      <span>Export Lab Report</span>
+                      <span>{tr.exportReport}</span>
                       <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>MD</span>
                     </a>
                     <button
@@ -738,14 +786,14 @@ export function App() {
                         api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId));
                       }}
                     >
-                      <span>Stop Simulation</span>
+                      <span>{tr.stopSimulation}</span>
                       <span className="mono" style={{ fontSize: 10, color: "var(--err)" }}>STOP</span>
                     </button>
                     <div className="popover-divider" />
                   </>
                 )}
 
-                <div className="popover-label">Plugins ({plugins.length})</div>
+                <div className="popover-label">{tr.pluginsLabel} ({plugins.length})</div>
                 {plugins.map((pl) => {
                   const en = pl.state === "enabled";
                   return (
@@ -774,9 +822,9 @@ export function App() {
                     setMoreMenuOpen(false);
                   }}
                 >
-                  <span>Appearance</span>
+                  <span>{tr.appearance}</span>
                   <span className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }}>
-                    {theme === "dark" ? "Light Mode" : "Dark Mode"}
+                    {theme === "dark" ? tr.lightMode : tr.darkMode}
                   </span>
                 </button>
               </div>
@@ -790,14 +838,14 @@ export function App() {
         {/* LEFT HARDWARE EQUIPMENT LIBRARY */}
         <aside className="sidebar-left">
           <div className="sidebar-header">
-            <span>Devices</span>
+            <span>{tr.devices}</span>
             <span className="mono" style={{ fontSize: 10 }}>17</span>
           </div>
           <div style={{ padding: "6px 8px 2px" }}>
             <input
               className="inp"
               style={{ width: "100%", padding: "4px 7px", fontSize: 11.5 }}
-              placeholder="Search device..."
+              placeholder={tr.searchDevice}
               value={paletteQuery}
               onChange={(e) => setPaletteQuery(e.target.value)}
             />
