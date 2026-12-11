@@ -4,6 +4,13 @@ All notable changes to **Nero Wire** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- **Full Multi-Lingual Workbench with Native RTL & LTR Support (`apps/web/src/i18n`)**:
+  - Instant language switcher in the header (`localStorage`-persisted + browser auto-detect) supporting **9 complete languages**: **English (`EN`)**, **Persian / فارسی (`FA`, RTL)**, **Arabic / العربية (`AR`, RTL)**, **Turkish (`TR`)**, **German (`DE`)**, **French (`FR`)**, **Spanish (`ES`)**, **Russian (`RU`)**, and **Chinese (`ZH`)**.
+  - Automatic `document.documentElement.dir` (`rtl` / `ltr`) and logical CSS layout mirroring for popovers, sidebars, and diagnostic cards, while preserving strict `LTR` isolation (`unicode-bidi: isolate`) on IPv4/IPv6 addresses, CIDRs, packet hex dumps, YAML manifests, isolated node terminals, and SVG schematic coordinates.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

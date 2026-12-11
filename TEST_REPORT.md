@@ -1,7 +1,7 @@
 # Nero Wire — Verification & Test Report
 
 Date: 2026-12-11
-Engine Version: `0.4.0`
+Engine Version: `0.5.0`
 Host: `Linux 5.4.289-qgki` (`aarch64` Android, 8 cores)
 
 ---
@@ -33,8 +33,8 @@ All automated Rust (12 crates), Web UI, TypeScript SDK, Python SDK, CLI, REST AP
 | **Live `nerowire mcp doctor` + `connect` + Auto-Attach E2E** | `nerowire server` + `mcp doctor` + `mcp connect` + zero-flag `mcp serve` | PASS | Verified `~/.nerowire/server.json` discovery, `2025-03-26` handshake (15ms), `Mcp-Session-Id`, HTTP `202` notification ack, 44 tools, live stdio bridge lab creation visible in REST API, zero-flag auto-attach, and clean `DELETE /mcp` teardown |
 | **Linux NetNS Kernel Test** | `real_network_namespace_capability_probe` | **SKIPPED** (explicit) | Non-root Android sandbox blocks `CLONE_NEWNET` (`EPERM`); reported explicitly as `[SKIPPED]` |
 | **Live Streamable HTTP `/mcp` Integration** | `curl POST /mcp` against `nerowire server` | PASS | Verified 40 tools, 5 prompts, live `launch_template` reflected immediately in REST API `/api/v1/labs/{id}`, and `resources/read` (`nerowire://labs/{id}/topology.yaml`) |
-| **Redesigned Web UI Typecheck & Build** | `cd apps/web && npm run typecheck && npm run build` | PASS | Precision industrial workbench built (`211.95 kB` JS / `65.09 kB` gzip) with zero TypeScript errors |
+| **Multi-Lingual Web UI Typecheck & Build (v0.5.0)** | `cd apps/web && npm run typecheck && npm run build` | PASS | 9-language i18n (`EN`, `FA` RTL, `AR` RTL, `TR`, `DE`, `FR`, `ES`, `RU`, `ZH`) + RTL layout & LTR technical isolation built (`303.78 kB` JS / `94.25 kB` gzip, `13.66 kB` CSS) with zero TypeScript errors |
 | **Linux Server `.tar.gz` & Debian `.deb` Packaging** | `./packaging/linux/build-linux-tarball.sh` & `build-deb.sh` | PASS | Validated `dpkg-deb --info`, `dpkg-deb --contents`, world-readable `0644`/`0755` permissions, `systemd` units, `postinst`/`prerm`, SHA256 checksums, and `bash -n` on all scripts |
-| **Python SDK Live E2E** | `PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v` | PASS (1/1, 0.27s) | Full lab lifecycle, benchmark, exec, packet query, link outage, Doctor diagnosis, snapshot restore, report export against live `nerowire server` |
-| **TypeScript SDK Live E2E** | `cd sdk/typescript && npm test` | PASS (1/1, 0.42s) | Verified end-to-end against live `nerowire server` |
+| **Python SDK Live E2E** | `PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v` | PASS (1/1, 0.269s) | Full lab lifecycle, benchmark, exec, packet query, link outage, Doctor diagnosis, snapshot restore, report export against live `nerowire server` |
+| **TypeScript SDK Live E2E** | `cd sdk/typescript && npm test` | PASS (1/1, 0.373s) | Verified end-to-end against live `nerowire server` |
 | **Markdown Documentation Links** | Internal link checker across 23 `.md` files | PASS | 0 broken internal links |

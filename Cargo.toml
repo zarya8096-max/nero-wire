@@ -16,22 +16,22 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/zarya8096-max/nero-wire"
 
 [workspace.dependencies]
-wire-core = { path = "crates/wire-core", version = "0.4.0" }
-wire-topology = { path = "crates/wire-topology", version = "0.4.0" }
-wire-packet = { path = "crates/wire-packet", version = "0.4.0" }
-wire-simulator = { path = "crates/wire-simulator", version = "0.4.0" }
-wire-runtime = { path = "crates/wire-runtime", version = "0.4.0" }
-wire-analysis = { path = "crates/wire-analysis", version = "0.4.0" }
-wire-storage = { path = "crates/wire-storage", version = "0.4.0" }
-wire-plugins = { path = "crates/wire-plugins", version = "0.4.0" }
-wire-api = { path = "crates/wire-api", version = "0.4.0" }
-wire-mcp = { path = "crates/wire-mcp", version = "0.4.0" }
+wire-core = { path = "crates/wire-core", version = "0.5.0" }
+wire-topology = { path = "crates/wire-topology", version = "0.5.0" }
+wire-packet = { path = "crates/wire-packet", version = "0.5.0" }
+wire-simulator = { path = "crates/wire-simulator", version = "0.5.0" }
+wire-runtime = { path = "crates/wire-runtime", version = "0.5.0" }
+wire-analysis = { path = "crates/wire-analysis", version = "0.5.0" }
+wire-storage = { path = "crates/wire-storage", version = "0.5.0" }
+wire-plugins = { path = "crates/wire-plugins", version = "0.5.0" }
+wire-api = { path = "crates/wire-api", version = "0.5.0" }
+wire-mcp = { path = "crates/wire-mcp", version = "0.5.0" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

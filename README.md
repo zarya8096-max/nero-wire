@@ -37,7 +37,7 @@ Traditional network testing workflows split across disconnected tools: one tool 
 | **REST API + WebSocket/SSE (`wire-api`)** | Implemented & Tested | Axum `/api/v1/*`, OpenAPI 3.1, loopback default, optional Bearer auth, rate limiter, live WebSocket/SSE |
 | **MCP Server & Live App Bridge (`wire-mcp`)** | Implemented & Live-Tested | Full **MCP `2025-03-26` Streamable HTTP** (`POST`/`GET` SSE/`DELETE /mcp` + `Mcp-Session-Id`) + **stdio-to-app bridge** (`nerowire mcp connect` / auto-attach `nerowire mcp serve`) connecting agents directly to your running local app or remote Linux server with **44 annotated tools**, live UI sync, Resources, 5 Prompts, `mcp doctor`, and `mcp config` |
 | **CLI (`nerowire`)** | Implemented & Tested | Full subcommand suite, persistent multi-session state, `--json`, shell completions |
-| **Web UI & Desktop (`apps/web`, `apps/desktop`)** | Web UI Built & Served / Tauri v2 Shell Ready | Dark/Light workbench, drag/drop canvas, zoom/pan, minimap, packet animation, overlays, terminal, Packet Inspector, Doctor, Chaos, Benchmark |
+| **Web UI & Desktop (`apps/web`, `apps/desktop`)** | Web UI Built & Served / Tauri v2 Shell Ready | Minimal Dark/Light workbench in **9 languages (English, فارسی RTL, العربية RTL, Türkçe, Deutsch, Français, Español, Русский, 中文)**, drag/drop canvas, zoom/pan, minimap, packet animation, overlays, isolated console, Packet Inspector + PCAP import, Doctor, Chaos, Benchmark |
 | **SDKs (`sdk/python`, `sdk/typescript`)** | Implemented & Live-Tested | Zero-dependency Python (`nerowire`) and TypeScript (`@nerowire/sdk`) clients verified against live `nerowire server` |
 | **Lab Templates (`templates/`)** | 20 Validated Templates | All 20 templates validated and simulated automatically in CI |
 

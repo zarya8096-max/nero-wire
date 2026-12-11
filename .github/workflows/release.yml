@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.4.0"
+        default: "0.5.0"
   push:
     tags:
       - "v*.*.*"
@@ -62,7 +62,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} -p wire-cli -p wire-nethelper
       - name: Package Linux tarball and .deb
         env:
-          VER: ${{ inputs.version || '0.4.0' }}
+          VER: ${{ inputs.version || '0.5.0' }}
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then VER="$TAG_VER"; fi
