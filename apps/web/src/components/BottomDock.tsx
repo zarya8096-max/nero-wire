@@ -32,6 +32,8 @@ interface Props {
   events: SimEventEntry[];
   latencySeries: Array<{ t: number; ms: number }>;
   statusMessage: string;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   onSetBottomTab: (t: BottomTab) => void;
   onSetTermNodeId: (id: string) => void;
   onSetPacketFilter: (f: string) => void;
@@ -51,6 +53,8 @@ export const BottomDock: React.FC<Props> = ({
   events,
   latencySeries,
   statusMessage,
+  collapsed,
+  onToggleCollapse,
   onSetBottomTab,
   onSetTermNodeId,
   onSetPacketFilter,
@@ -82,6 +86,11 @@ export const BottomDock: React.FC<Props> = ({
   const runCmd = async (cmdRaw: string) => {
     const cmd = cmdRaw.trim();
     if (!activeLabId || !termNodeId || !cmd) return;
+    if (cmd === "clear") {
+      setTermBuffers((prev) => ({ ...prev, [termNodeId]: "" }));
+      setTermInput("");
+      return;
+    }
     setTermHistory((h) => [cmd, ...h.slice(0, 49)]);
     setHistIdx(-1);
     setTermInput("");
@@ -98,33 +107,55 @@ export const BottomDock: React.FC<Props> = ({
     }
   };
 
+  const selectOrExpandTab = (tab: BottomTab) => {
+    if (collapsed) {
+      onSetBottomTab(tab);
+      onToggleCollapse();
+    } else if (bottomTab === tab) {
+      onToggleCollapse();
+    } else {
+      onSetBottomTab(tab);
+    }
+  };
+
   return (
     <section className="bottom-dock">
       <div className="tabs-bar">
-        <button className={`tab-btn ${bottomTab === "terminal" ? "active" : ""}`} onClick={() => onSetBottomTab("terminal")}>
-          Node Console
+        <button className={`tab-btn ${!collapsed && bottomTab === "terminal" ? "active" : ""}`} onClick={() => selectOrExpandTab("terminal")}>
+          Console
         </button>
-        <button className={`tab-btn ${bottomTab === "packets" ? "active" : ""}`} onClick={() => onSetBottomTab("packets")}>
-          Packet Inspector ({packets.length})
+        <button className={`tab-btn ${!collapsed && bottomTab === "packets" ? "active" : ""}`} onClick={() => selectOrExpandTab("packets")}>
+          Packets ({packets.length})
         </button>
-        <button className={`tab-btn ${bottomTab === "yaml" ? "active" : ""}`} onClick={() => onSetBottomTab("yaml")}>
-          YAML Manifest
+        <button className={`tab-btn ${!collapsed && bottomTab === "yaml" ? "active" : ""}`} onClick={() => selectOrExpandTab("yaml")}>
+          YAML
         </button>
-        <button className={`tab-btn ${bottomTab === "events" ? "active" : ""}`} onClick={() => onSetBottomTab("events")}>
-          Events & Telemetry ({events.length})
+        <button className={`tab-btn ${!collapsed && bottomTab === "events" ? "active" : ""}`} onClick={() => selectOrExpandTab("events")}>
+          Events ({events.length})
         </button>
 
-        <div className="mono" style={{ marginLeft: "auto", display: "flex", gap: 10, alignItems: "center", fontSize: 11, color: "var(--text-dim)" }}>
-          <span>{statusMessage}</span>
+        <div className="mono" style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", fontSize: 11, color: "var(--text-dim)" }}>
+          <span style={{ maxWidth: 320, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {statusMessage}
+          </span>
           {metrics && (
             <span className="pill">
-              CLK {(metrics.clock.now_us / 1000).toFixed(1)}ms · TX {metrics.total_packets_sent} · OK {metrics.total_packets_delivered} · DROP {metrics.total_packets_dropped}
+              {(metrics.clock.now_us / 1000).toFixed(1)}ms · TX {metrics.total_packets_sent} · OK {metrics.total_packets_delivered}
+              {metrics.total_packets_dropped > 0 ? ` · DROP ${metrics.total_packets_dropped}` : ""}
             </span>
           )}
+          <button
+            className="btn ghost"
+            style={{ padding: "2px 6px", fontSize: 11 }}
+            onClick={onToggleCollapse}
+            title={collapsed ? "Expand drawer (`)" : "Minimize drawer (`)"}
+          >
+            {collapsed ? "▴" : "▾"}
+          </button>
         </div>
       </div>
 
-      <div className="dock-body">
+      {!collapsed && <div className="dock-body">
         {/* TAB 1: MULTI-NODE ISOLATED TERMINAL */}
         {bottomTab === "terminal" && (
           <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 6 }}>
@@ -146,7 +177,7 @@ export const BottomDock: React.FC<Props> = ({
               <input
                 className="inp mono"
                 style={{ flex: 1, minWidth: 220 }}
-                placeholder="ip addr | ip route | ping -c 4 <target> | traceroute <target> | dig <host> | curl http://<host>/ | fw status | help"
+                placeholder="ping | mtr | iperf3 -c <host> | nc -zv <host> 80 | tcpdump | ip addr/link/route | bridge fdb | conntrack | curl -i | dig | help"
                 value={termInput}
                 onChange={(e) => setTermInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -163,7 +194,7 @@ export const BottomDock: React.FC<Props> = ({
               />
               <button className="btn primary" type="submit">Run</button>
               <div className="btn-group">
-                {["ip addr", "ip route", "fw status", "help"].map((q) => (
+                {["ip addr", "ip route", "tcpdump -c 10", "conntrack", "help"].map((q) => (
                   <button key={q} type="button" onClick={() => runCmd(q)}>{q}</button>
                 ))}
               </div>
@@ -211,17 +242,47 @@ export const BottomDock: React.FC<Props> = ({
                 </div>
                 <button className="btn ok" onClick={() => api.startCapture(activeLabId).then(onRefresh)}>Rec</button>
                 <button className="btn danger" onClick={() => api.stopCapture(activeLabId).then(onRefresh)}>Stop</button>
+                <label className="btn" style={{ cursor: "pointer" }} title="Import .pcap or .pcapng capture file">
+                  Import
+                  <input
+                    type="file"
+                    accept=".pcap,.pcapng,.cap"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const res = await api.importPackets(activeLabId, f);
+                        onStatus(`Imported ${res.imported} packets (${res.format}) from ${f.name}`);
+                        onRefresh();
+                      } catch (err) {
+                        onStatus(`Import failed: ${String(err)}`);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
                 <a className="btn" href={api.exportPacketsUrl(activeLabId, "pcap")}>PCAP</a>
                 <a className="btn" href={api.exportPacketsUrl(activeLabId, "pcapng")}>PCAPNG</a>
                 <a className="btn" href={api.exportPacketsUrl(activeLabId, "csv")}>CSV</a>
               </div>
 
               {packetStats && Object.keys(packetStats.protocol_distribution).length > 0 && (
-                <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 10.5 }} className="mono">
-                  <span style={{ color: "var(--text-faint)" }}>PROTOCOLS:</span>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 10.5, flexWrap: "wrap" }} className="mono">
                   {Object.entries(packetStats.protocol_distribution).map(([k, v]) => (
                     <span key={k} className={`proto-tag proto-${k}`}>{k}: {v}</span>
                   ))}
+                  {(packetStats.tcp_streams?.length ?? 0) > 0 && (
+                    <span className="pill">TCP Streams: {packetStats.tcp_streams?.length}</span>
+                  )}
+                  {(packetStats.dns_transactions?.length ?? 0) > 0 && (
+                    <span className="pill">DNS Tx: {packetStats.dns_transactions?.length}</span>
+                  )}
+                  {(packetStats.plugin_annotations?.length ?? 0) > 0 && (
+                    <span className="pill accent">
+                      Plugins: {packetStats.plugin_annotations?.length} notes
+                    </span>
+                  )}
                   {packetStats.dropped_backpressure > 0 && (
                     <span className="pill warn">Backpressure Drops: {packetStats.dropped_backpressure}</span>
                   )}
@@ -394,7 +455,7 @@ export const BottomDock: React.FC<Props> = ({
             </div>
           </div>
         )}
-      </div>
+      </div>}
     </section>
   );
 };

@@ -151,6 +151,23 @@ export interface CaptureStats {
   buffered_bytes: number;
   dropped_backpressure: number;
   protocol_distribution: Record<string, number>;
+  dns_transactions?: Array<{
+    transaction_id: number;
+    qname: string;
+    latency_us?: number | null;
+    answer_count: number;
+    rcode?: number | null;
+  }>;
+  tcp_streams?: Array<{
+    flow_id: string;
+    packet_count: number;
+    bytes: number;
+    saw_syn: boolean;
+    saw_syn_ack: boolean;
+    saw_fin: boolean;
+    saw_rst: boolean;
+  }>;
+  plugin_annotations?: Array<{ packet_id: number; plugin_id: string; note: string }>;
 }
 
 export interface TraceHop {
@@ -209,6 +226,31 @@ export interface DiagnoseResponse {
     alternate_paths: Array<{ nodes: string[]; links: string[]; total_latency_us: number }>;
     findings: DiagnosticFinding[];
   } | null;
+  plugin_findings?: Array<{ plugin_id: string; severity: string; message: string }>;
+}
+
+export interface BenchmarkComparison {
+  baseline_measured_at: string;
+  candidate_measured_at: string;
+  rtt_mean_delta_ms: number;
+  rtt_p95_delta_ms: number;
+  tcp_throughput_delta_mbps: number;
+  udp_throughput_delta_mbps: number;
+  packet_loss_delta_percent: number;
+  regression_detected: boolean;
+}
+
+export interface PluginInfo {
+  manifest: {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+    runtime: string;
+    capabilities: string[];
+    permissions: string[];
+  };
+  state: "registered" | "enabled" | "disabled";
 }
 
 export interface StatsSummary {
@@ -515,6 +557,25 @@ export const api = {
       `/labs/${encodeURIComponent(id)}/packets?limit=250&filter=${encodeURIComponent(filter)}`
     ),
   packetStats: (id: string) => req<CaptureStats>("GET", `/labs/${encodeURIComponent(id)}/packets/stats`),
+  importPackets: async (id: string, file: File): Promise<{ imported: number; format: string }> => {
+    const buf = await file.arrayBuffer();
+    const hdrs = authHeaders({ "Content-Type": "application/octet-stream" });
+    const resp = await fetch(`${API}/labs/${encodeURIComponent(id)}/packets/import`, {
+      method: "POST",
+      headers: hdrs,
+      body: buf,
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return resp.json();
+  },
+  listPlugins: () => req<{ plugins: PluginInfo[] }>("GET", "/plugins"),
+  togglePlugin: (pluginId: string, enabled: boolean) =>
+    req("POST", `/plugins/${encodeURIComponent(pluginId)}/toggle`, { enabled }),
+  listBenchmarks: (id: string) =>
+    req<{ runs: BenchmarkReport[]; latest_comparison: BenchmarkComparison | null }>(
+      "GET",
+      `/labs/${encodeURIComponent(id)}/benchmarks`
+    ),
   startCapture: (id: string) => req("POST", `/labs/${encodeURIComponent(id)}/capture/start`, { nodes: [] }),
   stopCapture: (id: string) => req("POST", `/labs/${encodeURIComponent(id)}/capture/stop`, {}),
   diagnose: (id: string, payload: Record<string, unknown>) =>

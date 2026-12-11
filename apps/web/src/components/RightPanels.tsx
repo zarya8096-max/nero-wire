@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   api,
+  BenchmarkComparison,
   BenchmarkReport,
   ChaosReport,
   DiagnoseResponse,
@@ -113,6 +114,7 @@ export const RightPanels: React.FC<Props> = ({
   // Benchmark state
   const [benchIters, setBenchIters] = useState(25);
   const [benchHistory, setBenchHistory] = useState<BenchmarkReport[]>([]);
+  const [benchComparison, setBenchComparison] = useState<BenchmarkComparison | null>(null);
 
   // Chaos state
   const [chaosYaml, setChaosYaml] = useState(DEFAULT_CHAOS_YAML);
@@ -590,6 +592,22 @@ export const RightPanels: React.FC<Props> = ({
                     </div>
                   ))
                 )}
+                {(doctorRes.plugin_findings?.length ?? 0) > 0 && (
+                  <>
+                    <div className="sec-hdr">
+                      <span>Plugin Diagnostics ({doctorRes.plugin_findings?.length})</span>
+                    </div>
+                    {doctorRes.plugin_findings?.map((pf, idx) => (
+                      <div key={idx} className="finding-card">
+                        <div style={{ display: "flex", gap: 5, marginBottom: 3 }}>
+                          <span className="pill accent mono">{pf.plugin_id}</span>
+                          <span className="pill warn">{pf.severity}</span>
+                        </div>
+                        <div style={{ fontSize: 11.5 }}>{pf.message}</div>
+                      </div>
+                    ))}
+                  </>
+                )}
               </>
             ) : (
               <div className="empty-box">
@@ -632,6 +650,8 @@ export const RightPanels: React.FC<Props> = ({
                     payload_bytes: 1200,
                   });
                   setBenchHistory((prev) => [res, ...prev.slice(0, 5)]);
+                  const hist = await api.listBenchmarks(activeLabId).catch(() => null);
+                  if (hist) setBenchComparison(hist.latest_comparison);
                   onRefresh();
                 } finally {
                   setBusy(false);
@@ -700,6 +720,23 @@ export const RightPanels: React.FC<Props> = ({
                 {latestBench.bottleneck_link && (
                   <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 6 }}>
                     Bottleneck link: <strong style={{ color: "var(--text)" }}>{latestBench.bottleneck_link}</strong>
+                  </div>
+                )}
+
+                {benchComparison && (
+                  <div className="finding-card" style={{ marginTop: 8 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                      <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>vs Previous Run</span>
+                      <span className={`pill ${benchComparison.regression_detected ? "err" : "ok"}`}>
+                        {benchComparison.regression_detected ? "REGRESSION" : "STABLE"}
+                      </span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11, color: "var(--text-dim)", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                      <span>RTT Δ: {benchComparison.rtt_mean_delta_ms >= 0 ? "+" : ""}{benchComparison.rtt_mean_delta_ms.toFixed(2)}ms</span>
+                      <span>P95 Δ: {benchComparison.rtt_p95_delta_ms >= 0 ? "+" : ""}{benchComparison.rtt_p95_delta_ms.toFixed(2)}ms</span>
+                      <span>TCP Δ: {benchComparison.tcp_throughput_delta_mbps >= 0 ? "+" : ""}{benchComparison.tcp_throughput_delta_mbps.toFixed(1)}Mbps</span>
+                      <span>Loss Δ: {benchComparison.packet_loss_delta_percent >= 0 ? "+" : ""}{benchComparison.packet_loss_delta_percent.toFixed(2)}%</span>
+                    </div>
                   </div>
                 )}
               </>

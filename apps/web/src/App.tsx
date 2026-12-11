@@ -9,6 +9,7 @@ import {
   NodeSpec,
   PacketTraceResult,
   ParsedPacket,
+  PluginInfo,
   SimEventEntry,
   SimMetrics,
   TemplateSummary,
@@ -107,6 +108,24 @@ export function App() {
   const [mcpSessions, setMcpSessions] = useState<McpSessionInfo[]>([]);
   const [mcpActivity, setMcpActivity] = useState<McpActivityEntry[]>([]);
 
+  // Minimal collapsible workbench panels, search & clean popovers
+  const [showLeft, setShowLeft] = useState(true);
+  const [showRight, setShowRight] = useState(true);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+
+  const refreshPlugins = useCallback(async () => {
+    try {
+      const res = await api.listPlugins();
+      setPlugins(res.plugins ?? []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshMcpStatus = useCallback(async () => {
     try {
       const st = await api.mcpStatus();
@@ -175,7 +194,8 @@ export function App() {
   useEffect(() => {
     refreshLists();
     refreshMcpStatus();
-  }, [refreshLists, refreshMcpStatus]);
+    refreshPlugins();
+  }, [refreshLists, refreshMcpStatus, refreshPlugins]);
 
   // Global live WebSocket bus: syncs AI agent lab creation, UI focus, traces & MCP sessions
   useEffect(() => {
@@ -316,6 +336,14 @@ export function App() {
       if (e.key === "Escape") {
         setConnectFromNode(null);
         setTool("select");
+        setNewMenuOpen(false);
+        setMoreMenuOpen(false);
+      } else if (e.key === "[") {
+        setShowLeft((v) => !v);
+      } else if (e.key === "]") {
+        setShowRight((v) => !v);
+      } else if (e.key === "`") {
+        setDockCollapsed((v) => !v);
       } else if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.metaKey) {
         setTool("select");
         setConnectFromNode(null);
@@ -482,23 +510,44 @@ export function App() {
     [selectedLinkId, topology]
   );
 
+  const filteredPalette = useMemo(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return PALETTE_GROUPS;
+    return PALETTE_GROUPS.map((g) => ({
+      ...g,
+      items: g.items.filter(
+        (it) =>
+          it.label.toLowerCase().includes(q) ||
+          it.code.toLowerCase().includes(q) ||
+          it.type.toLowerCase().includes(q)
+      ),
+    })).filter((g) => g.items.length > 0);
+  }, [paletteQuery]);
+
   return (
-    <div className="workbench">
-      {/* TOP INSTRUMENT BAR */}
+    <div
+      className={`workbench ${dockCollapsed ? "dock-collapsed" : ""}`}
+      onClick={() => {
+        if (newMenuOpen) setNewMenuOpen(false);
+        if (moreMenuOpen) setMoreMenuOpen(false);
+      }}
+    >
+      {/* MINIMAL SINGLE-ROW HEADER */}
       <header className="topbar">
         <div className="brand-mark mono">
-          <svg width="20" height="20" viewBox="0 0 64 64">
-            <rect width="64" height="64" rx="10" fill="#0F172A" />
-            <path d="M16 48 V16 L48 48 V16" fill="none" stroke="#22D3EE" strokeWidth="5.5" />
-            <circle cx="16" cy="48" r="5" fill="#22D3EE" />
+          <svg width="18" height="18" viewBox="0 0 64 64">
+            <rect width="64" height="64" rx="12" fill="#0F172A" />
+            <path d="M16 48 V16 L48 48 V16" fill="none" stroke="#38BDF8" strokeWidth="5.5" />
+            <circle cx="16" cy="48" r="5" fill="#38BDF8" />
             <circle cx="48" cy="16" r="5" fill="#F8FAFC" />
           </svg>
           <span className="brand-title">NERO WIRE</span>
-          <span className="brand-ver">v0.3</span>
         </div>
 
+        {/* Unified Lab Switcher + Clean New/Templates Menu */}
         <select
           className="inp mono"
+          style={{ maxWidth: 220 }}
           aria-label="Active lab"
           value={activeLabId ?? ""}
           onChange={(e) => {
@@ -506,74 +555,98 @@ export function App() {
             setActiveTrace(null);
           }}
         >
-          <option value="">Select Lab...</option>
+          <option value="">Select lab...</option>
           {labs.map((l) => (
             <option key={l.id} value={l.id}>
-              {l.name} ({l.id}) [{l.state}]
+              {l.name} ({l.state})
             </option>
           ))}
         </select>
 
-        <button className="btn" onClick={handleCreateBlankLab}>+ Lab</button>
-
-        <select
-          className="inp"
-          aria-label="Templates"
-          defaultValue=""
-          onChange={(e) => {
-            handleLaunchTemplate(e.target.value);
-            e.target.value = "";
-          }}
-        >
-          <option value="">Templates ({templates.length})...</option>
-          {templates.map((t) => (
-            <option key={t.name} value={t.name}>
-              {t.name} ({t.nodes}N/{t.links}L)
-            </option>
-          ))}
-        </select>
+        <div className="topbar-menu-wrap" onClick={(e) => e.stopPropagation()}>
+          <button
+            className="btn"
+            onClick={() => {
+              setMoreMenuOpen(false);
+              setNewMenuOpen((o) => !o);
+            }}
+          >
+            + New
+          </button>
+          {newMenuOpen && (
+            <div className="popover-menu left-align">
+              <button
+                className="popover-item"
+                style={{ fontWeight: 600 }}
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  handleCreateBlankLab();
+                }}
+              >
+                <span>Blank Simulation Lab</span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--accent)" }}>EMPTY</span>
+              </button>
+              <div className="popover-divider" />
+              <div className="popover-label">Templates ({templates.length})</div>
+              {templates.map((t) => (
+                <button
+                  key={t.name}
+                  className="popover-item"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    handleLaunchTemplate(t.name);
+                  }}
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {t.name}
+                  </span>
+                  <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>
+                    {t.nodes}N/{t.links}L
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         {activeLabId && (
           <>
             <div className="divider-v" />
             <div className="btn-group">
-              <button onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Start</button>
-              <button onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Pause</button>
-              <button onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Step</button>
-              <button onClick={() => api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>Stop</button>
+              <button
+                className={labInfo?.state === "running" ? "active" : ""}
+                onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
+              >
+                Run
+              </button>
+              <button
+                className={labInfo?.state === "paused" ? "active" : ""}
+                onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
+              >
+                Pause
+              </button>
+              <button onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>
+                Step
+              </button>
             </div>
 
-            <button className="btn primary" onClick={() => handleTrace()}>Trace Packet</button>
-
-            <button
-              className="btn"
-              onClick={async () => {
-                const snap = await api.createSnapshot(activeLabId, `snap-${new Date().toISOString().slice(11, 19)}`);
-                setStatusMessage(`Captured snapshot ${snap.id}`);
-                refreshActiveLab(activeLabId);
-              }}
-            >
-              Snapshot
+            <button className="btn primary" onClick={() => handleTrace()}>
+              Trace
             </button>
-
-            <a className="btn" href={api.reportUrl(activeLabId, "markdown")} target="_blank" rel="noreferrer">
-              Report
-            </a>
           </>
         )}
 
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
-          {labInfo && (
-            <span className={`pill ${labInfo.state === "running" ? "ok" : "warn"} mono`}>
-              <span className={`led ${labInfo.state === "running" ? "ok" : "warn"}`} />
-              {labInfo.mode.toUpperCase()} · SEED {labInfo.seed}
-            </span>
-          )}
           {validation && (
-            <span className={`pill ${validation.valid ? "ok" : "err"} mono`}>
+            <span
+              className={`pill ${validation.valid ? "ok" : "err"} mono`}
+              title={validation.valid ? "Topology valid" : validation.errors.map((e) => e.message).join("\n")}
+            >
+              <span className={`led ${validation.valid ? "ok" : "err"}`} />
               {validation.valid ? "VALID" : `${validation.errors.length} ERR`}
             </span>
           )}
+
           <button
             className="btn mono"
             onClick={() => {
@@ -585,27 +658,152 @@ export function App() {
                 ? { borderColor: "var(--ok)", color: "var(--ok)" }
                 : undefined
             }
-            title="Connect AI coding agents (Antigravity, Claude Code, Codex, Cursor, Claude Desktop) to this running app or remote Linux server via MCP"
+            title="Connect AI coding agents via MCP (Local App or Remote Server)"
           >
-            <span className={`led ${mcpSessions.length > 0 ? "ok" : "warn"}`} style={{ marginRight: 5 }} />
-            {mcpSessions.length > 0 ? `MCP · ${mcpSessions.length} LIVE` : "MCP Connect"}
+            <span className={`led ${mcpSessions.length > 0 ? "ok" : "warn"}`} />
+            {mcpSessions.length > 0 ? `MCP · ${mcpSessions.length}` : "MCP"}
           </button>
-          <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}>
-            {theme === "dark" ? "Light" : "Dark"}
+
+          <div className="divider-v" />
+
+          {/* Clean Panel Toggles */}
+          <button
+            className={`btn ghost ${showLeft ? "active" : ""}`}
+            onClick={() => setShowLeft((v) => !v)}
+            title="Toggle Equipment Rail ([)"
+          >
+            ◧
           </button>
+          <button
+            className={`btn ghost ${!dockCollapsed ? "active" : ""}`}
+            onClick={() => setDockCollapsed((v) => !v)}
+            title="Toggle Console & Packets (`)"
+          >
+            ⬓
+          </button>
+          <button
+            className={`btn ghost ${showRight ? "active" : ""}`}
+            onClick={() => setShowRight((v) => !v)}
+            title="Toggle Inspector (])"
+          >
+            ◨
+          </button>
+
+          {/* Clean Overflow Menu for Snapshot, Report, Plugins, Theme */}
+          <div className="topbar-menu-wrap" onClick={(e) => e.stopPropagation()}>
+            <button
+              className="btn ghost"
+              onClick={() => {
+                setNewMenuOpen(false);
+                refreshPlugins();
+                setMoreMenuOpen((o) => !o);
+              }}
+              title="Snapshots, Reports, Plugins & Theme"
+            >
+              ⋯
+            </button>
+            {moreMenuOpen && (
+              <div className="popover-menu">
+                {activeLabId && (
+                  <>
+                    <button
+                      className="popover-item"
+                      onClick={async () => {
+                        setMoreMenuOpen(false);
+                        const snap = await api.createSnapshot(
+                          activeLabId,
+                          `snap-${new Date().toISOString().slice(11, 19)}`
+                        );
+                        setStatusMessage(`Captured snapshot ${snap.id}`);
+                        refreshActiveLab(activeLabId);
+                      }}
+                    >
+                      <span>Create Snapshot</span>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>SAVE</span>
+                    </button>
+                    <a
+                      className="popover-item"
+                      href={api.reportUrl(activeLabId, "markdown")}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => setMoreMenuOpen(false)}
+                    >
+                      <span>Export Lab Report</span>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>MD</span>
+                    </a>
+                    <button
+                      className="popover-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId));
+                      }}
+                    >
+                      <span>Stop Simulation</span>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--err)" }}>STOP</span>
+                    </button>
+                    <div className="popover-divider" />
+                  </>
+                )}
+
+                <div className="popover-label">Plugins ({plugins.length})</div>
+                {plugins.map((pl) => {
+                  const en = pl.state === "enabled";
+                  return (
+                    <button
+                      key={pl.manifest.id}
+                      className="popover-item"
+                      onClick={async () => {
+                        await api.togglePlugin(pl.manifest.id, !en);
+                        refreshPlugins();
+                        if (activeLabId) refreshActiveLab(activeLabId);
+                      }}
+                    >
+                      <span>{pl.manifest.name}</span>
+                      <span className={`pill ${en ? "ok" : ""}`} style={{ padding: "1px 5px", fontSize: 9.5 }}>
+                        {en ? "ON" : "OFF"}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                <div className="popover-divider" />
+                <button
+                  className="popover-item"
+                  onClick={() => {
+                    setTheme((t) => (t === "dark" ? "light" : "dark"));
+                    setMoreMenuOpen(false);
+                  }}
+                >
+                  <span>Appearance</span>
+                  <span className="mono" style={{ fontSize: 10, color: "var(--text-dim)" }}>
+                    {theme === "dark" ? "Light Mode" : "Dark Mode"}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* THREE-COLUMN ENGINEERING WORKSPACE */}
-      <div className="main-area">
+      {/* THREE-COLUMN COLLAPSIBLE ENGINEERING WORKSPACE */}
+      <div className={`main-area ${!showLeft ? "hide-left" : ""} ${!showRight ? "hide-right" : ""}`}>
         {/* LEFT HARDWARE EQUIPMENT LIBRARY */}
         <aside className="sidebar-left">
           <div className="sidebar-header">
-            <span>Equipment</span>
-            <span className="mono" style={{ fontSize: 10 }}>17 TYPES</span>
+            <span>Devices</span>
+            <span className="mono" style={{ fontSize: 10 }}>17</span>
+          </div>
+          <div style={{ padding: "6px 8px 2px" }}>
+            <input
+              className="inp"
+              style={{ width: "100%", padding: "4px 7px", fontSize: 11.5 }}
+              placeholder="Search device..."
+              value={paletteQuery}
+              onChange={(e) => setPaletteQuery(e.target.value)}
+            />
           </div>
           <div className="palette-scroll">
-            {PALETTE_GROUPS.map((grp) => (
+            {filteredPalette.map((grp) => (
               <div key={grp.title}>
                 <div className="palette-group-hdr">{grp.title}</div>
                 {grp.items.map((item) => (
@@ -760,6 +958,8 @@ export function App() {
         events={events}
         latencySeries={latencySeries}
         statusMessage={statusMessage}
+        collapsed={dockCollapsed}
+        onToggleCollapse={() => setDockCollapsed((v) => !v)}
         onSetBottomTab={setBottomTab}
         onSetTermNodeId={setTermNodeId}
         onSetPacketFilter={setPacketFilter}
