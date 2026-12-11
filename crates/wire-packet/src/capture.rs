@@ -160,7 +160,31 @@ impl PacketCaptureBuffer {
         self.dropped_backpressure = dropped_backpressure;
     }
 
-    /// Queries buffered packets with an optional Filter DSL expression and pagination.
+    /// Imports externally parsed packets (e.g., from PCAP/PCAPNG files) into the ring buffer,
+    /// enforcing the same backpressure and memory limits while reassigning sequential packet IDs.
+    pub fn import_packets(&mut self, packets: Vec<ParsedPacket>) -> usize {
+        let was_active = self.active;
+        let prev_targets = std::mem::take(&mut self.target_nodes);
+        self.active = true;
+        let mut next_id = self
+            .packets
+            .back()
+            .map(|p| p.id.saturating_add(1))
+            .unwrap_or(1)
+            .max(self.total_captured.saturating_add(1));
+        let mut imported = 0usize;
+        for mut p in packets {
+            p.id = next_id;
+            next_id = next_id.saturating_add(1);
+            self.push(p);
+            imported += 1;
+        }
+        self.active = was_active;
+        self.target_nodes = prev_targets;
+        imported
+    }
+
+    /// Queries buffered packets with an optional Filter DSL expression and zero-waste single-pass pagination.
     pub fn query(
         &self,
         filter_str: Option<&str>,
@@ -171,19 +195,17 @@ impl PacketCaptureBuffer {
             Some(s) if !s.trim().is_empty() => FilterExpr::parse(s)?,
             _ => FilterExpr::parse("")?,
         };
-        let matched: Vec<ParsedPacket> = self
-            .packets
-            .iter()
-            .filter(|p| filter.matches(p))
-            .cloned()
-            .collect();
-        let total_matched = matched.len();
         let bounded_limit = limit.clamp(1, 1000);
-        let page = matched
-            .into_iter()
-            .skip(offset)
-            .take(bounded_limit)
-            .collect();
+        let mut total_matched = 0usize;
+        let mut page = Vec::with_capacity(bounded_limit.min(self.packets.len()));
+        for pkt in &self.packets {
+            if filter.matches(pkt) {
+                if total_matched >= offset && page.len() < bounded_limit {
+                    page.push(pkt.clone());
+                }
+                total_matched += 1;
+            }
+        }
         Ok(CaptureQueryResult {
             total_matched,
             offset,

@@ -56,6 +56,21 @@ impl FirewallState {
         Self::default()
     }
 
+    /// Returns tracked stateful connection 5-tuples `(proto, src:port, dst:port)` for a node.
+    pub fn conntrack_for_node(&self, node_id: &str) -> Vec<(u8, String, String)> {
+        self.conntrack
+            .iter()
+            .filter(|e| e.node_id == node_id)
+            .map(|e| {
+                (
+                    e.protocol,
+                    format!("{}:{}", e.src_ip, e.src_port),
+                    format!("{}:{}", e.dst_ip, e.dst_port),
+                )
+            })
+            .collect()
+    }
+
     /// Evaluates a packet against `node_id`'s firewall rules for `chain`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(

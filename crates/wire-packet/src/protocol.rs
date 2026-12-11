@@ -1206,9 +1206,23 @@ impl PacketBuilder {
         qname: &str,
         answer_count: u16,
     ) -> Vec<u8> {
+        Self::build_dns_payload_with_rcode(txid, is_response, qname, answer_count, 0)
+    }
+
+    pub fn build_dns_payload_with_rcode(
+        txid: u16,
+        is_response: bool,
+        qname: &str,
+        answer_count: u16,
+        rcode: u8,
+    ) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
         buf.extend_from_slice(&txid.to_be_bytes());
-        let flags: u16 = if is_response { 0x8180 } else { 0x0100 };
+        let flags: u16 = if is_response {
+            0x8180 | u16::from(rcode & 0x0f)
+        } else {
+            0x0100
+        };
         buf.extend_from_slice(&flags.to_be_bytes());
         buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
         buf.extend_from_slice(&answer_count.to_be_bytes()); // ANCOUNT
@@ -1224,6 +1238,47 @@ impl PacketBuilder {
         buf.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
         buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
         buf
+    }
+
+    /// Builds a minimal RFC 8446 / TLS 1.2 ClientHello record carrying an unencrypted SNI extension
+    /// for realistic HTTPS/TLS metadata inspection (application payload remains strictly encrypted).
+    pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+        let host = sni.as_bytes();
+        // SNI extension: type(2)=0x0000, ext_len(2), list_len(2), name_type(1)=0, name_len(2), name
+        let sni_list_len = (3 + host.len()) as u16;
+        let sni_ext_len = 2 + sni_list_len;
+        let mut exts = Vec::with_capacity(4 + sni_ext_len as usize);
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&sni_ext_len.to_be_bytes());
+        exts.extend_from_slice(&sni_list_len.to_be_bytes());
+        exts.push(0x00); // host_name
+        exts.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        exts.extend_from_slice(host);
+
+        let mut body = Vec::with_capacity(64 + exts.len());
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0x42; 32]); // Client Random
+        body.push(0); // Session ID len = 0
+        body.extend_from_slice(&2u16.to_be_bytes()); // Cipher suites len = 2
+        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.extend_from_slice(&[0x01, 0x00]); // Compression: null
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let hs_len = body.len();
+        let mut hs = Vec::with_capacity(4 + hs_len);
+        hs.push(0x01); // HandshakeType::ClientHello
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.push(0x16); // ContentType::Handshake
+        rec.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record header
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
     }
 
     pub fn build_arp(

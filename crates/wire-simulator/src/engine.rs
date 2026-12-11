@@ -1802,14 +1802,17 @@ impl SimulationEngine {
             });
         }
 
-        // Send DNS response packet back
+        // Send real paired DNS response packet back (QR=1, matching txid, real rcode & answer count)
+        let resolved = !answers.is_empty();
+        let query_txid = (trace.trace_id & 0xffff) as u16;
+        let query_sp = (40000 + (trace.trace_id % 20000)) as u16;
         let mut total_us = trace.total_latency_us;
-        if let Some(src_ip) = trace.source_ip {
+        if let (Some(src_ip), Some(dst_ip)) = (trace.source_ip, trace.destination_ip) {
             if let Ok(rev) = self.send_packet(PacketRequest {
                 source_node: dns_id.clone(),
                 destination: src_ip.to_string(),
-                protocol: "dns".into(),
-                dst_port: Some(53),
+                protocol: "udp".into(),
+                dst_port: Some(query_sp),
                 src_port: Some(53),
                 payload_bytes: 64,
                 ttl: 64,
@@ -1817,10 +1820,24 @@ impl SimulationEngine {
                 dns_qname: Some(qname.to_string()),
             }) {
                 total_us = total_us.saturating_add(rev.total_latency_us);
+                if rev.delivered {
+                    let smac = MacAddress::deterministic(&dns_id, "eth0");
+                    let dmac = MacAddress::deterministic(source_node, "eth0");
+                    let rcode = if resolved { 0 } else { 3 }; // NOERROR vs NXDOMAIN
+                    let resp_dns = PacketBuilder::build_dns_payload_with_rcode(
+                        query_txid,
+                        true,
+                        qname,
+                        answers.len() as u16,
+                        rcode,
+                    );
+                    let resp_frame = PacketBuilder::build_udp(
+                        smac, dmac, None, dst_ip, src_ip, 64, 53, query_sp, &resp_dns,
+                    );
+                    self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &resp_frame);
+                }
             }
         }
-
-        let resolved = !answers.is_empty();
         self.log_event(
             "dns_lookup",
             Some(source_node.to_string()),
@@ -1878,17 +1895,22 @@ impl SimulationEngine {
             }
         }
 
-        // 1. TCP SYN + SYN-ACK handshake latency
+        // 1. Ephemeral client port & TCP SYN -> HTTP GET / TLS ClientHello stream
+        let client_port = 49152 + (self.next_trace_id % 14000) as u16;
         let syn_trace = self.send_packet(PacketRequest {
             source_node: source_node.to_string(),
             destination: resolved_target.clone(),
-            protocol: "http".into(),
+            protocol: if port == 443 {
+                "https".into()
+            } else {
+                "http".into()
+            },
             dst_port: Some(port),
-            src_port: None,
+            src_port: Some(client_port),
             payload_bytes: 120,
             ttl: 64,
             http_path: Some(path.to_string()),
-            dns_qname: None,
+            dns_qname: Some(target.to_string()),
         })?;
 
         if !syn_trace.delivered {
@@ -2033,17 +2055,60 @@ impl SimulationEngine {
             });
         };
 
-        // Return response packet to source
+        // Return response packet to source using matching ephemeral client_port & full TCP lifecycle frames
         let mut return_us = syn_trace.total_latency_us;
-        if let Some(src_ip) = syn_trace.source_ip {
+        if let (Some(src_ip), Some(dst_ip)) = (syn_trace.source_ip, syn_trace.destination_ip) {
+            let reply_origin = syn_trace
+                .destination_node
+                .clone()
+                .unwrap_or_else(|| target_node_id.clone());
+            let cmac = MacAddress::deterministic(source_node, "eth0");
+            let smac = MacAddress::deterministic(&reply_origin, "eth0");
+
+            // Emit SYN + SYN-ACK frames on matching 4-tuple so Packet Inspector TCP Stream Analysis tracks handshake
+            let syn_raw = PacketBuilder::build_tcp(
+                cmac,
+                smac,
+                None,
+                src_ip,
+                dst_ip,
+                64,
+                client_port,
+                port,
+                1000,
+                0,
+                TcpFlags {
+                    syn: true,
+                    ..Default::default()
+                },
+                &[],
+            );
+            let synack_raw = PacketBuilder::build_tcp(
+                smac,
+                cmac,
+                None,
+                dst_ip,
+                src_ip,
+                64,
+                port,
+                client_port,
+                2000,
+                1001,
+                TcpFlags {
+                    syn: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &[],
+            );
+            self.capture_frame(source_node, "eth0", PacketDirection::Outbound, &syn_raw);
+            self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &synack_raw);
+
             if let Ok(rev) = self.send_packet(PacketRequest {
-                source_node: syn_trace
-                    .destination_node
-                    .clone()
-                    .unwrap_or_else(|| target_node_id.clone()),
+                source_node: reply_origin.clone(),
                 destination: src_ip.to_string(),
-                protocol: "http".into(),
-                dst_port: Some(port),
+                protocol: "tcp".into(),
+                dst_port: Some(client_port),
                 src_port: Some(port),
                 payload_bytes: body.len().max(64),
                 ttl: 64,
@@ -2070,6 +2135,49 @@ impl SimulationEngine {
                     });
                 }
                 return_us = rev.total_latency_us;
+                let preview = &body[..body.len().min(256)];
+                let http_resp = format!(
+                    "HTTP/1.1 {status_code} OK\r\nServer: nerowire-sim\r\nX-Backend: {target_node_id}\r\nContent-Length: {}\r\n\r\n{preview}",
+                    body.len()
+                );
+                let resp_raw = PacketBuilder::build_tcp(
+                    smac,
+                    cmac,
+                    None,
+                    dst_ip,
+                    src_ip,
+                    64,
+                    port,
+                    client_port,
+                    2001,
+                    1121,
+                    TcpFlags {
+                        psh: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    http_resp.as_bytes(),
+                );
+                let fin_raw = PacketBuilder::build_tcp(
+                    cmac,
+                    smac,
+                    None,
+                    src_ip,
+                    dst_ip,
+                    64,
+                    client_port,
+                    port,
+                    1121,
+                    2001 + http_resp.len() as u32,
+                    TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    &[],
+                );
+                self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &resp_raw);
+                self.capture_frame(source_node, "eth0", PacketDirection::Outbound, &fin_raw);
             }
         }
 
@@ -2363,8 +2471,34 @@ fn build_frame_for_request(
                 http.as_bytes(),
             )
         }
-        "tcp" | "https" | "tls" => {
-            let data = vec![0x17u8; payload_bytes.min(1400)];
+        "https" | "tls" => {
+            let sni_host = req
+                .dns_qname
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| dst_ip.to_string());
+            let ch = PacketBuilder::build_tls_client_hello(&sni_host);
+            PacketBuilder::build_tcp(
+                src_mac,
+                dst_mac,
+                vlan,
+                src_ip,
+                dst_ip,
+                ttl,
+                sp,
+                dp,
+                (trace_id * 100) as u32,
+                1,
+                TcpFlags {
+                    psh: true,
+                    ack: true,
+                    ..Default::default()
+                },
+                &ch,
+            )
+        }
+        "tcp" => {
+            let data = vec![0x41u8; payload_bytes.min(1400)];
             PacketBuilder::build_tcp(
                 src_mac,
                 dst_mac,

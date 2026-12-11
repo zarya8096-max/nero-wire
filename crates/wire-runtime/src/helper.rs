@@ -304,6 +304,104 @@ impl ResourceLedger {
     }
 }
 
+/// Deterministic `nw-<lab8>-<suffix>` OS resource identifier generator complying strictly
+/// with [`validate_lab_resource_name`] (12..=48 lowercase alphanumeric/dash chars).
+pub fn scoped_resource_name(lab_id: &str, suffix: &str) -> String {
+    let clean_lab: String = lab_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(8)
+        .collect();
+    let padded_lab = format!("{clean_lab:0<8}");
+    let clean_suf: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let suf = if clean_suf.is_empty() {
+        "res".to_string()
+    } else {
+        clean_suf
+    };
+    format!("nw-{padded_lab}-{suf}")
+}
+
+/// Unix Domain Socket IPC client for talking to the scoped `wire-nethelper` daemon
+/// when executing `RuntimeMode::Real` labs on Linux without running the API/UI as root.
+#[derive(Debug, Clone)]
+pub struct NetHelperClient {
+    pub socket_path: PathBuf,
+}
+
+impl NetHelperClient {
+    pub fn default_socket() -> Self {
+        let path = std::env::var("NEROWIRE_NETHELPER_SOCK")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/run/nerowire/nethelper.sock"));
+        Self { socket_path: path }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.socket_path.exists()
+    }
+
+    #[cfg(unix)]
+    pub fn send(&self, req: &NetHelperRequest) -> WireResult<NetHelperResponse> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        req.validate_security()?;
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            WireError::Runtime(format!(
+                "cannot connect to wire-nethelper at {}: {e}",
+                self.socket_path.display()
+            ))
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let payload =
+            serde_json::to_string(req).map_err(|e| WireError::Serialization(e.to_string()))?;
+        writeln!(stream, "{payload}")?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let resp: NetHelperResponse = serde_json::from_str(line.trim())
+            .map_err(|e| WireError::ParseError(format!("invalid wire-nethelper reply: {e}")))?;
+        if !resp.ok {
+            return Err(WireError::Runtime(format!(
+                "wire-nethelper rejected request: {}",
+                resp.message
+            )));
+        }
+        Ok(resp)
+    }
+
+    #[cfg(not(unix))]
+    pub fn send(&self, _req: &NetHelperRequest) -> WireResult<NetHelperResponse> {
+        Err(WireError::UnsupportedPlatform(
+            "wire-nethelper Unix domain socket IPC is supported on Linux/Unix hosts only".into(),
+        ))
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_imports(_: IpAddr, _: PathBuf) {}
 

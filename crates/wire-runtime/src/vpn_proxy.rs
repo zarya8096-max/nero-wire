@@ -260,7 +260,25 @@ pub fn evaluate_vpn_proxy_tunnel(
         .as_deref()
         .map(SecretRedactor::redact);
 
-    let _ = total_bytes_delivered;
+    // Protocol-specific & throughput-proportional CPU/memory model (kernel WireGuard vs userspace TLS/proxy)
+    let (base_cpu, cpu_per_100mbps, base_mem_mb) = match descriptor.id.as_str() {
+        "wireguard" => (0.6, 1.4, 8.0),
+        "socks5" | "http_proxy" => (0.9, 1.8, 14.0),
+        "shadowsocks" => (1.3, 2.6, 18.0),
+        "xray" | "sing_box" => (1.8, 3.2, 34.0),
+        "openvpn" => (2.4, 4.8, 28.0),
+        _ => (1.5, 3.0, 22.0),
+    };
+    let estimated_cpu_percent = if tunnel_established {
+        (base_cpu + (effective_throughput_mbps / 100.0) * cpu_per_100mbps).min(95.0)
+    } else {
+        0.2
+    };
+    let estimated_memory_mb = if tunnel_established {
+        base_mem_mb + (total_bytes_delivered as f64 / (1024.0 * 1024.0)) * 0.5
+    } else {
+        base_mem_mb * 0.5
+    };
 
     Ok(VpnProxyEvalResult {
         label: cfg.label.clone(),
@@ -274,8 +292,8 @@ pub fn evaluate_vpn_proxy_tunnel(
         effective_mtu,
         stability_score,
         dns_resolved_in_lab: dns_resolved,
-        estimated_cpu_percent: if tunnel_established { 4.2 } else { 0.5 },
-        estimated_memory_mb: 24.0,
+        estimated_cpu_percent,
+        estimated_memory_mb,
         redacted_config_note: redacted_note,
     })
 }

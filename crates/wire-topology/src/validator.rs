@@ -97,9 +97,11 @@ impl TopologyValidator {
         }
 
         // 3. Node IDs, interface uniqueness, duplicate IP detection, firewall limits
-        let mut seen_nodes: HashSet<&str> = HashSet::new();
-        let mut seen_ips: HashMap<IpAddr, String> = HashMap::new();
-        let mut node_ifaces: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut node_map: HashMap<&str, &crate::model::Node> =
+            HashMap::with_capacity(topo.nodes.len());
+        let mut seen_ips: HashMap<IpAddr, String> = HashMap::with_capacity(topo.nodes.len() * 2);
+        let mut node_ifaces: HashMap<&str, HashSet<&str>> =
+            HashMap::with_capacity(topo.nodes.len());
 
         for node in &topo.nodes {
             if let Err(e) = validate_safe_identifier(&node.id, "node.id") {
@@ -110,7 +112,7 @@ impl TopologyValidator {
                     target: Some(node.id.clone()),
                 });
             }
-            if !seen_nodes.insert(node.id.as_str()) {
+            if node_map.insert(node.id.as_str(), node).is_some() {
                 errors.push(ValidationIssue {
                     severity: IssueSeverity::Error,
                     code: "DUPLICATE_NODE_ID".into(),
@@ -277,9 +279,11 @@ impl TopologyValidator {
             }
         }
 
-        // 6. Links validation (endpoints, duplicates, L3 subnet match, MTU mismatch)
-        let mut seen_links: HashSet<&str> = HashSet::new();
-        let mut used_endpoints: HashMap<String, String> = HashMap::new();
+        // 6. Links validation (O(L) via node_map + connected_nodes index)
+        let mut seen_links: HashSet<&str> = HashSet::with_capacity(topo.links.len());
+        let mut used_endpoints: HashMap<String, String> =
+            HashMap::with_capacity(topo.links.len() * 2);
+        let mut connected_nodes: HashSet<&str> = HashSet::with_capacity(topo.nodes.len());
 
         for link in &topo.links {
             if let Err(e) = validate_safe_identifier(&link.id, "link.id") {
@@ -337,8 +341,10 @@ impl TopologyValidator {
                 });
             }
 
-            let src_node = topo.node(&link.source.node);
-            let dst_node = topo.node(&link.target.node);
+            let src_node = node_map.get(link.source.node.as_str()).copied();
+            let dst_node = node_map.get(link.target.node.as_str()).copied();
+            connected_nodes.insert(link.source.node.as_str());
+            connected_nodes.insert(link.target.node.as_str());
             if src_node.is_none() {
                 errors.push(ValidationIssue {
                     severity: IssueSeverity::Error,
@@ -446,23 +452,44 @@ impl TopologyValidator {
             }
         }
 
-        // 7. Route validation (node exists, gateway belongs to a directly connected subnet)
+        // 7. Route validation (O(N + R) via node_map, global_routes_by_node, seen_ips & connected_nodes)
+        let mut global_routes_by_node: HashMap<&str, Vec<&crate::model::GlobalRoute>> =
+            HashMap::with_capacity(topo.routes.len());
         for gr in &topo.routes {
-            if topo.node(&gr.node).is_none() {
+            if !node_map.contains_key(gr.node.as_str()) {
                 errors.push(ValidationIssue {
                     severity: IssueSeverity::Error,
                     code: "UNKNOWN_ROUTE_NODE".into(),
                     message: format!("route targets unknown node '{}'", gr.node),
                     target: Some(gr.node.clone()),
                 });
+            } else {
+                global_routes_by_node
+                    .entry(gr.node.as_str())
+                    .or_default()
+                    .push(gr);
             }
         }
 
         for node in &topo.nodes {
-            let routes = topo.effective_routes_for(&node.id);
+            let mut routes: Vec<crate::model::RouteEntry> = node.routes.clone();
+            if let Some(extra) = global_routes_by_node.get(node.id.as_str()) {
+                for gr in extra {
+                    routes.push(crate::model::RouteEntry {
+                        destination: gr.destination,
+                        gateway: gr.gateway,
+                        interface: gr.interface.clone(),
+                        metric: gr.metric,
+                    });
+                }
+            }
             for route in &routes {
                 if let Some(ref ifname) = route.interface {
-                    if node.interface(ifname).is_none() {
+                    if !node_ifaces
+                        .get(node.id.as_str())
+                        .map(|s| s.contains(ifname.as_str()))
+                        .unwrap_or(false)
+                    {
                         errors.push(ValidationIssue {
                             severity: IssueSeverity::Error,
                             code: "INVALID_ROUTE_INTERFACE".into(),
@@ -490,7 +517,7 @@ impl TopologyValidator {
                             target: Some(node.id.clone()),
                         });
                     }
-                    if topo.find_ip_owner(gw).is_none() {
+                    if !seen_ips.contains_key(&gw) {
                         warnings.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
                             code: "GATEWAY_IP_UNASSIGNED".into(),
@@ -504,11 +531,8 @@ impl TopologyValidator {
                 }
             }
 
-            // Warn if a non-switch endpoint has interfaces but zero links
-            let has_link = topo
-                .links
-                .iter()
-                .any(|l| l.source.node == node.id || l.target.node == node.id);
+            // Warn if a non-switch endpoint has interfaces but zero links (O(1) lookup)
+            let has_link = connected_nodes.contains(node.id.as_str());
             if !has_link && topo.nodes.len() > 1 && node.node_type != NodeType::Custom {
                 warnings.push(ValidationIssue {
                     severity: IssueSeverity::Warning,

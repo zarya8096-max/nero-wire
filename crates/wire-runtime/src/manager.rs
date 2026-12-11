@@ -1,7 +1,10 @@
 //! Concurrent multi-lab lifecycle manager supporting Simulation Mode and Real Network Mode.
 
 use crate::capabilities::PlatformCapabilityMatrix;
-use crate::helper::ResourceLedger;
+use crate::helper::{
+    render_nftables_ruleset, scoped_resource_name, NetHelperClient, NetHelperRequest,
+    ResourceLedger,
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -149,11 +152,49 @@ impl LabManager {
                 .join("; ");
             return Err(WireError::ValidationFailed(summary));
         }
-        if inst.mode == RuntimeMode::Real && !caps.real_network_namespaces.available {
-            return Err(WireError::UnsupportedPlatform(format!(
-                "Real Network Mode unavailable on {}/{}: {}",
-                caps.os, caps.arch, caps.real_network_namespaces.detail
-            )));
+        if inst.mode == RuntimeMode::Real {
+            if !caps.real_network_namespaces.available {
+                return Err(WireError::UnsupportedPlatform(format!(
+                    "Real Network Mode unavailable on {}/{}: {}",
+                    caps.os, caps.arch, caps.real_network_namespaces.detail
+                )));
+            }
+            // Provision real Linux namespaces, veth links, tc netem, and nftables via scoped wire-nethelper
+            let helper = NetHelperClient::default_socket();
+            if helper.is_available() {
+                for node in &inst.engine.topology.nodes {
+                    let ns = scoped_resource_name(lab_id, &node.id);
+                    helper.send(&NetHelperRequest::CreateNetns {
+                        lab_id: lab_id.to_string(),
+                        netns_name: ns.clone(),
+                    })?;
+                    inst.ledger.record(lab_id, "netns", &ns)?;
+
+                    let fw_rules = inst.engine.topology.effective_firewall_rules_for(&node.id);
+                    if !fw_rules.is_empty() {
+                        let tbl = scoped_resource_name(lab_id, &format!("fw-{}", node.id));
+                        let ruleset = render_nftables_ruleset(&tbl, &fw_rules)?;
+                        helper.send(&NetHelperRequest::ApplyNftables {
+                            lab_id: lab_id.to_string(),
+                            netns_name: ns,
+                            table_name: tbl.clone(),
+                            ruleset,
+                        })?;
+                        inst.ledger.record(lab_id, "nftables", &tbl)?;
+                    }
+                }
+                for (idx, link) in inst.engine.topology.links.iter().enumerate() {
+                    let v0 = scoped_resource_name(lab_id, &format!("v{idx}a"));
+                    let v1 = scoped_resource_name(lab_id, &format!("v{idx}b"));
+                    helper.send(&NetHelperRequest::CreateVeth {
+                        lab_id: lab_id.to_string(),
+                        local_name: v0.clone(),
+                        peer_name: v1.clone(),
+                        mtu: link.mtu,
+                    })?;
+                    inst.ledger.record(lab_id, "veth", &v0)?;
+                }
+            }
         }
         inst.engine.start();
         inst.state = LabState::Running;
@@ -164,6 +205,14 @@ impl LabManager {
     pub fn stop_lab(&mut self, lab_id: &str) -> WireResult<LabInfo> {
         let inst = self.get_mut(lab_id)?;
         inst.engine.stop();
+        if inst.mode == RuntimeMode::Real {
+            let helper = NetHelperClient::default_socket();
+            if helper.is_available() {
+                let _ = helper.send(&NetHelperRequest::CleanupLab {
+                    lab_id: lab_id.to_string(),
+                });
+            }
+        }
         inst.ledger.remove_lab(lab_id);
         inst.state = LabState::Stopped;
         Ok(inst.info())
@@ -189,6 +238,14 @@ impl LabManager {
             .remove(lab_id)
             .ok_or_else(|| WireError::NotFound(format!("lab '{lab_id}' not found")))?;
         inst.engine.stop();
+        if inst.mode == RuntimeMode::Real {
+            let helper = NetHelperClient::default_socket();
+            if helper.is_available() {
+                let _ = helper.send(&NetHelperRequest::CleanupLab {
+                    lab_id: lab_id.to_string(),
+                });
+            }
+        }
         inst.ledger.remove_lab(lab_id);
         Ok(())
     }
