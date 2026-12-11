@@ -4,6 +4,20 @@ All notable changes to **Nero Wire** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Realistic Network Engineering Console (`wire-simulator`)**: Expanded the isolated node console with `mtr [-c N]`, `iperf3 -c <target> [-t N] [-l BYTES] [-u]`, `nc [-u] -zv <host> <port>`, `tcpdump [-c N] [filter]`, `ip link [set <if> up|down]`, `ip route add/del`, `bridge fdb`, `conntrack`, `wg`, `curl -i/-I`, and `clear`.
+- **Wire-Accurate Protocol Streams**: Paired DNS queries with matching-TXID DNS responses (`NOERROR`/`NXDOMAIN`) for live DNS Transaction latency tracking; full TCP `SYN` → `SYN-ACK` → `HTTP GET` → `HTTP 200` → `FIN-ACK` streams on matching ephemeral ports for Packet Inspector TCP Stream Analysis; RFC 8446 TLS `ClientHello` SNI metadata framing (never decrypting application payloads).
+- **PCAP/PCAPNG Import, Benchmark History Comparison & Active Plugin Hooks**: Added `POST /api/v1/labs/{id}/packets/import`, `nerowire capture import <file>`, `GET /api/v1/labs/{id}/benchmarks` (automatic run-over-run regression delta), and live `PluginRegistry` wiring into Network Doctor (`plugin_findings`) and Packet Inspector (`plugin_annotations`).
+- **Real Network Mode `wire-nethelper` IPC Wiring (`wire-runtime`)**: Added `NetHelperClient` Unix domain socket client and wired `LabManager::start_lab` / `stop_lab` / `delete_lab` to provision and clean up scoped `nw-*` Linux netns/veth/nftables resources via `wire-nethelper`.
+- **Minimal, Calm Workbench UI Redesign (`apps/web`)**: Streamlined 46px single-row header with unified `+ New / Templates` and `⋯` menus (Snapshot, Report, Plugin toggles, Dark/Light), collapsible Left/Right/Bottom drawers (`[`/`]`/`` ` ``), searchable Equipment rail, live PCAP Import, Plugin Diagnostics, and Benchmark delta comparison.
+
+### Changed & Optimized
+- **O(N + L) Topology Validator (`wire-topology`)**: Replaced 5 quadratic `O(N×L)` / `O(N×R)` linear scans with hash-indexed lookups (`node_map`, `connected_nodes`, `seen_ips`, `global_routes_by_node`), cutting 1,000-node / 10,000-link validation + init to **364 ms even in unoptimized debug builds**.
+- **Zero-Waste Packet Capture Query (`wire-packet`)**: Replaced clone-all-then-slice pagination with single-pass window cloning.
+- **Protocol-Accurate VPN Resource Modeling (`wire-runtime`)**: Replaced static VPN CPU/RAM constants with protocol-specific, throughput-proportional models (WireGuard kernel vs OpenVPN/Xray/sing-box/SOCKS5).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
