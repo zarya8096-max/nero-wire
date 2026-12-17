@@ -4,8 +4,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use wire_core::{SecretRedactor, WireResult};
 use wire_simulator::{PacketRequest, SimulationEngine};
+use wire_topology::ServiceSpec;
 
 /// Metadata & license boundary for external VPN/Proxy software integrations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -162,37 +164,127 @@ pub fn evaluate_vpn_proxy_tunnel(
     let mut total_bytes_delivered = 0usize;
     let mut total_time_us = 0u64;
 
+    let gw_node = engine.topology.node(&cfg.gateway_node);
+    let gw_service_running = gw_node
+        .map(|n| {
+            let has_vpn_or_proxy = n
+                .services
+                .iter()
+                .any(|s| matches!(s, ServiceSpec::Vpn { .. } | ServiceSpec::Proxy { .. }));
+            !has_vpn_or_proxy
+                || n.services.iter().any(|s| {
+                    s.is_running()
+                        && matches!(
+                            (cfg.protocol_id.as_str(), s),
+                            ("wireguard" | "openvpn" | "ipsec", ServiceSpec::Vpn { .. })
+                                | (_, ServiceSpec::Proxy { .. })
+                        )
+                })
+        })
+        .unwrap_or(false);
+
     // 1. Tunnel handshake to gateway
-    let gw_ping = engine.ping(&cfg.client_node, &cfg.gateway_node, 2, 64)?;
-    let tunnel_established = gw_ping.received > 0;
-    let connect_time_ms = if tunnel_established {
-        gw_ping.avg_ms * descriptor.handshake_rtts
+    let (tunnel_established, connect_time_ms) = if cfg.client_node == cfg.gateway_node {
+        (gw_service_running, 0.0)
     } else {
-        0.0
+        let gw_ping = engine.ping(&cfg.client_node, &cfg.gateway_node, 2, 64)?;
+        let ok = gw_service_running && gw_ping.received > 0;
+        let ct = if ok {
+            gw_ping.avg_ms * descriptor.handshake_rtts
+        } else {
+            0.0
+        };
+        (ok, ct)
     };
 
-    // 2. End-to-end payload probes with tunnel encapsulation overhead
+    // 2. End-to-end payload probes genuinely routed through client -> gateway (encapsulated) -> target
     let encap_bytes = cfg
         .payload_bytes
         .saturating_add(descriptor.tunnel_overhead_bytes as usize);
+    let tunnel_proto = match cfg.protocol_id.as_str() {
+        "socks5" | "http_proxy" | "xray" | "sing_box" => "tcp",
+        _ => "udp",
+    };
+    let tunnel_port = match cfg.protocol_id.as_str() {
+        "wireguard" => 51820,
+        "openvpn" => 1194,
+        "socks5" => 1080,
+        "http_proxy" => 8080,
+        _ => 443,
+    };
+
+    let mut path_min_bw_mbps = f64::INFINITY;
+    let mut path_min_mtu = u16::MAX;
+    let mut traversed_links: HashSet<String> = HashSet::new();
+
     if tunnel_established {
         for _ in 0..probe_count {
-            let trace = engine.send_packet(PacketRequest {
-                source_node: cfg.client_node.clone(),
-                destination: cfg.target_node.clone(),
-                protocol: "udp".into(),
-                dst_port: Some(51820),
-                src_port: None,
-                payload_bytes: encap_bytes,
-                ttl: 64,
-                http_path: None,
-                dns_qname: None,
-            })?;
-            if trace.delivered {
-                let rtt_ms = (trace.total_latency_us as f64 * 2.0) / 1000.0;
+            let mut one_way_us = 0u64;
+            let mut delivered = true;
+
+            if cfg.client_node != cfg.gateway_node {
+                let leg1 = engine.send_packet(PacketRequest {
+                    source_node: cfg.client_node.clone(),
+                    destination: cfg.gateway_node.clone(),
+                    protocol: tunnel_proto.into(),
+                    dst_port: Some(tunnel_port),
+                    src_port: None,
+                    payload_bytes: encap_bytes,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                })?;
+                for h in &leg1.hops {
+                    if let Some(ref lid) = h.link_id {
+                        if let Some(l) = engine.topology.link(lid) {
+                            traversed_links.insert(lid.clone());
+                            path_min_bw_mbps =
+                                path_min_bw_mbps.min(l.directional_params(&h.node_id).0.mbps());
+                            path_min_mtu = path_min_mtu.min(l.mtu);
+                        }
+                    }
+                }
+                if !leg1.delivered {
+                    delivered = false;
+                } else {
+                    one_way_us = one_way_us.saturating_add(leg1.total_latency_us);
+                }
+            }
+
+            if delivered && cfg.gateway_node != cfg.target_node {
+                let leg2 = engine.send_packet(PacketRequest {
+                    source_node: cfg.gateway_node.clone(),
+                    destination: cfg.target_node.clone(),
+                    protocol: "tcp".into(),
+                    dst_port: Some(80),
+                    src_port: None,
+                    payload_bytes: cfg.payload_bytes,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                })?;
+                for h in &leg2.hops {
+                    if let Some(ref lid) = h.link_id {
+                        if let Some(l) = engine.topology.link(lid) {
+                            traversed_links.insert(lid.clone());
+                            path_min_bw_mbps =
+                                path_min_bw_mbps.min(l.directional_params(&h.node_id).0.mbps());
+                            path_min_mtu = path_min_mtu.min(l.mtu);
+                        }
+                    }
+                }
+                if !leg2.delivered {
+                    delivered = false;
+                } else {
+                    one_way_us = one_way_us.saturating_add(leg2.total_latency_us);
+                }
+            }
+
+            if delivered {
+                let rtt_ms = (one_way_us as f64 * 2.0) / 1000.0;
                 rtts_ms.push(rtt_ms);
                 total_bytes_delivered += cfg.payload_bytes;
-                total_time_us += trace.total_latency_us.max(1);
+                total_time_us += one_way_us.max(1);
             }
         }
     }
@@ -211,16 +303,9 @@ pub fn evaluate_vpn_proxy_tunnel(
         0.0
     };
 
-    // Estimate bottleneck bandwidth minus encapsulation header ratio
-    let min_link_bw = engine
-        .topology
-        .links
-        .iter()
-        .filter(|l| l.up)
-        .map(|l| l.bandwidth.mbps())
-        .fold(f64::INFINITY, f64::min);
-    let base_bw = if min_link_bw.is_finite() {
-        min_link_bw
+    // Compute bottleneck bandwidth and path MTU strictly across traversed links
+    let base_bw = if path_min_bw_mbps.is_finite() {
+        path_min_bw_mbps
     } else {
         0.0
     };
@@ -232,15 +317,11 @@ pub fn evaluate_vpn_proxy_tunnel(
         0.0
     };
 
-    // Path MTU minus tunnel overhead
-    let min_mtu = engine
-        .topology
-        .links
-        .iter()
-        .filter(|l| l.up)
-        .map(|l| l.mtu)
-        .min()
-        .unwrap_or(1500);
+    let min_mtu = if path_min_mtu < u16::MAX {
+        path_min_mtu
+    } else {
+        1500
+    };
     let effective_mtu = min_mtu.saturating_sub(descriptor.tunnel_overhead_bytes);
 
     let dns_resolved = if let Some(ref host) = cfg.dns_test_hostname {
@@ -303,13 +384,16 @@ pub fn compare_vpn_configs(
     engine: &mut SimulationEngine,
     configs: &[VpnProxyEvalConfig],
 ) -> WireResult<VpnProxyComparison> {
+    let baseline = engine.snapshot();
     let mut results = Vec::with_capacity(configs.len());
     for c in configs {
+        engine.restore_snapshot(&baseline);
         results.push(evaluate_vpn_proxy_tunnel(engine, c)?);
     }
+    engine.restore_snapshot(&baseline);
     let fastest_latency_label = results
         .iter()
-        .filter(|r| r.tunnel_established)
+        .filter(|r| r.tunnel_established && r.packet_loss_percent < 100.0 && r.avg_latency_ms > 0.0)
         .min_by(|a, b| a.avg_latency_ms.total_cmp(&b.avg_latency_ms))
         .map(|r| r.label.clone());
     let highest_throughput_label = results

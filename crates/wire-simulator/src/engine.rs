@@ -7,16 +7,16 @@ use crate::router::RoutingEngine;
 use crate::switch::SwitchState;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::net::IpAddr;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use wire_core::{
-    Bandwidth, DeterministicRng, InputLimits, MacAddress, PacketLoss, SimDuration, WireError,
-    WireResult,
+    Bandwidth, CidrAddr, DeterministicRng, InputLimits, MacAddress, PacketLoss, SimDuration,
+    WireError, WireResult,
 };
 use wire_packet::{
     parse_ethernet_frame, PacketBuilder, PacketCaptureBuffer, PacketDirection, TcpFlags,
 };
-use wire_topology::{FirewallChain, Link, Node, ServiceSpec, Topology};
+use wire_topology::{FirewallChain, LbAlgorithm, Link, Node, RouteEntry, ServiceSpec, Topology};
 
 /// Reason a simulated packet was dropped before reaching its destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -87,6 +87,8 @@ pub struct PacketTraceResult {
     pub source_ip: Option<IpAddr>,
     pub destination_node: Option<String>,
     pub destination_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub destination_port: Option<u16>,
     pub delivered: bool,
     pub total_latency_us: u64,
     pub hops: Vec<TraceHop>,
@@ -106,6 +108,8 @@ pub struct PingResult {
     pub received: usize,
     pub loss_percent: f64,
     pub rtts_ms: Vec<f64>,
+    #[serde(default)]
+    pub probe_rtts_ms: Vec<Option<f64>>,
     pub min_ms: f64,
     pub avg_ms: f64,
     pub max_ms: f64,
@@ -208,6 +212,8 @@ pub struct SimulationSnapshot {
     pub topology: Topology,
     pub clock: SimClock,
     pub seed: u64,
+    #[serde(default)]
+    pub rng_word_pos: u128,
     pub next_seq: u64,
     pub next_packet_id: u64,
     pub next_trace_id: u64,
@@ -217,12 +223,34 @@ pub struct SimulationSnapshot {
     pub node_runtime: BTreeMap<String, NodeRuntimeState>,
     pub dhcp_leases: BTreeMap<String, String>,
     pub event_log: Vec<SimLogEvent>,
+    #[serde(default)]
+    pub pending_events: Vec<SimEvent>,
+    #[serde(default)]
+    pub total_sent: u64,
+    #[serde(default)]
+    pub total_delivered: u64,
+    #[serde(default)]
+    pub total_dropped: u64,
+    #[serde(default)]
+    pub lb_cursor: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LinkRuntimeState {
     pub busy_until_us: u64,
+    #[serde(default)]
+    pub fwd_busy_until_us: u64,
+    #[serde(default)]
+    pub rev_busy_until_us: u64,
     pub queue_depth: usize,
+    #[serde(default)]
+    pub fwd_departures_us: Vec<u64>,
+    #[serde(default)]
+    pub rev_departures_us: Vec<u64>,
+    #[serde(default)]
+    pub fwd_queued_bytes: usize,
+    #[serde(default)]
+    pub rev_queued_bytes: usize,
     pub packets_transmitted: u64,
     pub bytes_transmitted: u64,
     pub packets_dropped_loss: u64,
@@ -690,6 +718,21 @@ impl SimulationEngine {
     /// enforcing L2 switching, L3 routing, stateful firewalls, NAT, link impairments,
     /// MTU, TTL, and capturing real `ParsedPacket` frames at every hop.
     pub fn send_packet(&mut self, req: PacketRequest) -> WireResult<PacketTraceResult> {
+        self.send_packet_internal(req, FrameOverride::None, true)
+    }
+
+    /// Sends a simulated packet while keeping `self.clock.now_us` fixed at the burst injection
+    /// timestamp, enabling concurrent FIFO queueing, burst absorption, and `QueueFull` testing.
+    pub fn send_packet_burst(&mut self, req: PacketRequest) -> WireResult<PacketTraceResult> {
+        self.send_packet_internal(req, FrameOverride::None, false)
+    }
+
+    fn send_packet_internal(
+        &mut self,
+        req: PacketRequest,
+        frame_override: FrameOverride,
+        advance_clock: bool,
+    ) -> WireResult<PacketTraceResult> {
         // Apply any scheduled discrete events (e.g. Link.schedule) due at or before current virtual clock
         let due_clock = self.clock.now_us;
         while let Some(peek) = self.queue.peek() {
@@ -720,6 +763,7 @@ impl SimulationEngine {
                 source_ip: self.topology.primary_ip(&req.source_node),
                 destination_node: None,
                 destination_ip: None,
+                destination_port: req.dst_port,
                 delivered: false,
                 total_latency_us: 0,
                 hops: vec![],
@@ -740,6 +784,7 @@ impl SimulationEngine {
                 source_ip: self.topology.primary_ip(&req.source_node),
                 destination_node: None,
                 destination_ip: None,
+                destination_port: req.dst_port,
                 delivered: false,
                 total_latency_us: 0,
                 hops: vec![],
@@ -786,6 +831,7 @@ impl SimulationEngine {
                 source_ip: None,
                 destination_node: dst_node_opt,
                 destination_ip: Some(dst_ip),
+                destination_port: req.dst_port,
                 delivered: false,
                 total_latency_us: 0,
                 hops: vec![],
@@ -828,6 +874,7 @@ impl SimulationEngine {
         let mut current_node = req.source_node.clone();
         let mut ttl = req.ttl;
         let mut total_latency_us = 0u64;
+        let mut sim_now_us = self.clock.now_us;
         let mut hops = Vec::new();
         let mut captured_ids = Vec::new();
         let mut step_num = 1usize;
@@ -840,7 +887,7 @@ impl SimulationEngine {
         // Outbound firewall check at source node
         let out_fw = self.firewall_state.evaluate(
             &self.topology,
-            self.clock.now_us,
+            sim_now_us,
             &current_node,
             FirewallChain::Outbound,
             cur_src_ip,
@@ -858,6 +905,7 @@ impl SimulationEngine {
                 source_ip: Some(cur_src_ip),
                 destination_node: dst_node_opt,
                 destination_ip: Some(dst_ip),
+                destination_port: dst_port,
                 delivered: false,
                 total_latency_us: 0,
                 hops: vec![TraceHop {
@@ -865,7 +913,7 @@ impl SimulationEngine {
                     node_id: current_node.clone(),
                     interface: "outbound".into(),
                     link_id: None,
-                    timestamp_us: self.clock.now_us,
+                    timestamp_us: sim_now_us,
                     hop_latency_us: 0,
                     action: "dropped_firewall".into(),
                     detail: out_fw.reason.clone(),
@@ -880,6 +928,84 @@ impl SimulationEngine {
 
         // Hop-by-hop forwarding loop (bounded by TTL / 64 hops)
         for _ in 0..64 {
+            // Check DNAT / Reverse-SNAT BEFORE checking local IP ownership so PortForward to a router WAN IP
+            // translates into the internal backend instead of terminating on the router itself.
+            if current_node != req.source_node {
+                let cur_node_ref = self.topology.node(&current_node).cloned();
+                if let Some(ref cn) = cur_node_ref {
+                    if !cn.enabled {
+                        self.total_dropped += 1;
+                        return Ok(self.dropped_result(
+                            trace_id,
+                            &req.source_node,
+                            src_ip,
+                            dst_node_opt,
+                            Some(dst_ip),
+                            total_latency_us,
+                            hops,
+                            DropReason::NodeDisabled,
+                            &current_node,
+                            "transit node is disabled".into(),
+                            None,
+                            captured_ids,
+                        ));
+                    }
+                }
+
+                // Reverse SNAT for return traffic destined to a masqueraded WAN IP
+                if let Some(orig_client_ip) = self.firewall_state.reverse_snat(
+                    &current_node,
+                    cur_src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                ) {
+                    dst_ip = orig_client_ip;
+                    hops.push(TraceHop {
+                        step: step_num,
+                        node_id: current_node.clone(),
+                        interface: "nat".into(),
+                        link_id: None,
+                        timestamp_us: sim_now_us,
+                        hop_latency_us: 0,
+                        action: "un_snat".into(),
+                        detail: format!("Reverse SNAT translated destination back to {dst_ip}"),
+                    });
+                    step_num += 1;
+                }
+
+                // Apply DNAT/PortForward if configured (checked against pre-NAT local ownership)
+                let dst_is_local = self
+                    .topology
+                    .find_ip_owner(dst_ip)
+                    .map(|(owner, _)| owner.id == current_node)
+                    .unwrap_or(false);
+                let (new_dst, new_dport, dnat_rule) = self.firewall_state.apply_dnat(
+                    &self.topology,
+                    &current_node,
+                    cur_src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    dst_is_local,
+                );
+                if let Some(r_id) = dnat_rule {
+                    dst_ip = new_dst;
+                    dst_port = new_dport;
+                    hops.push(TraceHop {
+                        step: step_num,
+                        node_id: current_node.clone(),
+                        interface: "nat".into(),
+                        link_id: None,
+                        timestamp_us: sim_now_us,
+                        hop_latency_us: 0,
+                        action: "dnat".into(),
+                        detail: format!("DNAT rule '{r_id}' translated destination to {dst_ip}"),
+                    });
+                    step_num += 1;
+                }
+            }
+
             // Arrived at destination IP owner?
             let arrived_iface = self
                 .topology
@@ -891,7 +1017,7 @@ impl SimulationEngine {
                     // Inbound firewall check on destination
                     let in_fw = self.firewall_state.evaluate(
                         &self.topology,
-                        self.clock.now_us,
+                        sim_now_us,
                         &current_node,
                         FirewallChain::Inbound,
                         cur_src_ip,
@@ -908,7 +1034,7 @@ impl SimulationEngine {
                             node_id: current_node.clone(),
                             interface: owner_iface_name,
                             link_id: None,
-                            timestamp_us: self.clock.now_us,
+                            timestamp_us: sim_now_us,
                             hop_latency_us: 0,
                             action: "dropped_firewall".into(),
                             detail: in_fw.reason.clone(),
@@ -919,6 +1045,7 @@ impl SimulationEngine {
                             source_ip: src_ip,
                             destination_node: Some(current_node.clone()),
                             destination_ip: Some(dst_ip),
+                            destination_port: dst_port,
                             delivered: false,
                             total_latency_us,
                             hops,
@@ -937,7 +1064,7 @@ impl SimulationEngine {
                         node_id: current_node.clone(),
                         interface: owner_iface_name.clone(),
                         link_id: None,
-                        timestamp_us: self.clock.now_us,
+                        timestamp_us: sim_now_us,
                         hop_latency_us: 0,
                         action: "delivered".into(),
                         detail: format!(
@@ -967,6 +1094,7 @@ impl SimulationEngine {
                         source_ip: src_ip,
                         destination_node: Some(current_node),
                         destination_ip: Some(dst_ip),
+                        destination_port: dst_port,
                         delivered: true,
                         total_latency_us,
                         hops,
@@ -979,27 +1107,10 @@ impl SimulationEngine {
                 }
             }
 
-            // If transit node, verify forwarding capability, TTL, DNAT, and Forward firewall chain
+            // If transit node, verify L3 forwarding capability, Forward firewall chain, and TTL
             if current_node != req.source_node {
                 let cur_node_ref = self.topology.node(&current_node).cloned();
                 if let Some(ref cn) = cur_node_ref {
-                    if !cn.enabled {
-                        self.total_dropped += 1;
-                        return Ok(self.dropped_result(
-                            trace_id,
-                            &req.source_node,
-                            src_ip,
-                            dst_node_opt,
-                            Some(dst_ip),
-                            total_latency_us,
-                            hops,
-                            DropReason::NodeDisabled,
-                            &current_node,
-                            "transit node is disabled".into(),
-                            None,
-                            captured_ids,
-                        ));
-                    }
                     if !cn.node_type.forwards_l3() {
                         self.record_node_drop(&current_node);
                         self.total_dropped += 1;
@@ -1023,29 +1134,10 @@ impl SimulationEngine {
                     }
                 }
 
-                // Apply DNAT/PortForward if configured
-                let (new_dst, new_dport, dnat_rule) =
-                    FirewallState::apply_dnat(&self.topology, &current_node, dst_ip, dst_port);
-                if let Some(r_id) = dnat_rule {
-                    dst_ip = new_dst;
-                    dst_port = new_dport;
-                    hops.push(TraceHop {
-                        step: step_num,
-                        node_id: current_node.clone(),
-                        interface: "nat".into(),
-                        link_id: None,
-                        timestamp_us: self.clock.now_us,
-                        hop_latency_us: 0,
-                        action: "dnat".into(),
-                        detail: format!("DNAT rule '{r_id}' translated destination to {dst_ip}"),
-                    });
-                    step_num += 1;
-                }
-
                 // Forward firewall evaluation
                 let fwd_fw = self.firewall_state.evaluate(
                     &self.topology,
-                    self.clock.now_us,
+                    sim_now_us,
                     &current_node,
                     FirewallChain::Forward,
                     cur_src_ip,
@@ -1062,7 +1154,7 @@ impl SimulationEngine {
                         node_id: current_node.clone(),
                         interface: "forward".into(),
                         link_id: None,
-                        timestamp_us: self.clock.now_us,
+                        timestamp_us: sim_now_us,
                         hop_latency_us: 0,
                         action: "dropped_firewall".into(),
                         detail: fwd_fw.reason.clone(),
@@ -1103,7 +1195,7 @@ impl SimulationEngine {
                         node_id: current_node.clone(),
                         interface: "ttl".into(),
                         link_id: None,
-                        timestamp_us: self.clock.now_us,
+                        timestamp_us: sim_now_us,
                         hop_latency_us: 0,
                         action: "dropped_ttl".into(),
                         detail: format!("TTL expired at '{current_node}' (possible routing loop)"),
@@ -1141,7 +1233,7 @@ impl SimulationEngine {
                     node_id: current_node.clone(),
                     interface: "rib".into(),
                     link_id: None,
-                    timestamp_us: self.clock.now_us,
+                    timestamp_us: sim_now_us,
                     hop_latency_us: 0,
                     action: "dropped_no_route".into(),
                     detail: format!("no active route on '{current_node}' towards {dst_ip}"),
@@ -1162,17 +1254,59 @@ impl SimulationEngine {
                 ));
             };
 
-            // Apply SNAT/Masquerade on egress if configured
-            let (translated_src, snat_rule) = FirewallState::apply_snat(
-                &self.topology,
+            // Apply Reverse-DNAT for backend replies, otherwise SNAT/Masquerade on egress
+            let mut active_src_port = src_port;
+            let mut dnat_reversed = false;
+            if let Some((orig_wan_ip, orig_wan_port)) = self.firewall_state.reverse_dnat(
                 &current_node,
-                &decision.egress_interface,
                 cur_src_ip,
-            );
-            if snat_rule.is_some() {
-                cur_src_ip = translated_src;
-                if src_ip.is_none() {
+                dst_ip,
+                active_src_port,
+                dst_port,
+            ) {
+                cur_src_ip = orig_wan_ip;
+                active_src_port = orig_wan_port;
+                src_ip = Some(cur_src_ip);
+                dnat_reversed = true;
+                hops.push(TraceHop {
+                    step: step_num,
+                    node_id: current_node.clone(),
+                    interface: "nat".into(),
+                    link_id: None,
+                    timestamp_us: sim_now_us,
+                    hop_latency_us: 0,
+                    action: "un_dnat".into(),
+                    detail: format!(
+                        "Reverse DNAT restored reply source to {cur_src_ip}:{}",
+                        active_src_port.unwrap_or(0)
+                    ),
+                });
+                step_num += 1;
+            }
+            if !dnat_reversed {
+                let (translated_src, snat_rule) = self.firewall_state.apply_snat(
+                    &self.topology,
+                    &current_node,
+                    &decision.egress_interface,
+                    cur_src_ip,
+                    dst_ip,
+                    active_src_port,
+                    dst_port,
+                );
+                if let Some(ref srule) = snat_rule {
+                    cur_src_ip = translated_src;
                     src_ip = Some(cur_src_ip);
+                    hops.push(TraceHop {
+                        step: step_num,
+                        node_id: current_node.clone(),
+                        interface: decision.egress_interface.clone(),
+                        link_id: None,
+                        timestamp_us: sim_now_us,
+                        hop_latency_us: 0,
+                        action: "snat".into(),
+                        detail: format!("SNAT rule '{srule}' translated source to {cur_src_ip}"),
+                    });
+                    step_num += 1;
                 }
             }
 
@@ -1220,6 +1354,7 @@ impl SimulationEngine {
 
             let raw_frame = build_frame_for_request(
                 &req,
+                &frame_override,
                 src_mac,
                 dst_mac,
                 egress_vlan,
@@ -1227,14 +1362,15 @@ impl SimulationEngine {
                 dst_ip,
                 proto_num,
                 ttl,
-                src_port,
+                active_src_port,
                 dst_port,
                 req.payload_bytes + vpn_overhead,
                 trace_id,
             );
 
             // Capture TX packet on egress interface
-            let tx_pkt_id = self.capture_frame(
+            let tx_pkt_id = self.capture_frame_at(
+                sim_now_us,
                 &current_node,
                 &decision.egress_interface,
                 if current_node == req.source_node {
@@ -1255,16 +1391,40 @@ impl SimulationEngine {
                 nr.bytes_tx += raw_frame.len() as u64;
             }
 
-            // Traverse first physical link + any intermediate L2 switch links
-            let mut segments: Vec<(String, String, String)> = vec![(
+            // Traverse first physical link + any intermediate L2 switch links (with accurate ingress port & VLAN FDB learning)
+            type TransitSegment = (String, String, String, Option<(String, String, u16)>);
+            let mut segments: Vec<TransitSegment> = vec![(
                 current_node.clone(),
                 decision.egress_interface.clone(),
                 decision.link_id.clone(),
+                None,
             )];
-            segments.extend(decision.l2_transit_hops.clone());
+            if !decision.l2_hops.is_empty() {
+                for l2h in &decision.l2_hops {
+                    segments.push((
+                        l2h.switch_node.clone(),
+                        l2h.egress_interface.clone(),
+                        l2h.link_id.clone(),
+                        Some((
+                            l2h.switch_node.clone(),
+                            l2h.ingress_interface.clone(),
+                            l2h.vlan_id,
+                        )),
+                    ));
+                }
+            } else {
+                for (sw, eif, lid) in &decision.l2_transit_hops {
+                    segments.push((
+                        sw.clone(),
+                        eif.clone(),
+                        lid.clone(),
+                        Some((sw.clone(), eif.clone(), egress_vlan.unwrap_or(1))),
+                    ));
+                }
+            }
 
-            for (seg_idx, (from_n, from_if, lid)) in segments.iter().enumerate() {
-                let Some(link) = self.topology.link(lid).cloned() else {
+            for (from_n, from_if, lid, l2_meta) in segments {
+                let Some(link) = self.topology.link(&lid).cloned() else {
                     self.total_dropped += 1;
                     return Ok(self.dropped_result(
                         trace_id,
@@ -1275,49 +1435,61 @@ impl SimulationEngine {
                         total_latency_us,
                         hops,
                         DropReason::LinkDown,
-                        from_n,
+                        &from_n,
                         format!("link '{lid}' missing"),
                         None,
                         captured_ids,
                     ));
                 };
 
-                // Learn source MAC on intermediate switches
-                if seg_idx > 0 {
-                    let vid = egress_vlan.unwrap_or(1);
-                    let learned = self.switch_state.learn_mac(
-                        from_n,
-                        vid,
-                        src_mac,
-                        from_if,
-                        self.clock.now_us,
-                    );
+                // Learn source MAC on intermediate switch ingress port + effective VLAN + record switch forwarding
+                if let Some((sw_id, in_if, vid)) = l2_meta {
+                    let learned = self
+                        .switch_state
+                        .learn_mac(&sw_id, vid, src_mac, &in_if, sim_now_us);
                     if learned {
                         self.log_event(
                             "switch_fdb_learn",
-                            Some(from_n.clone()),
+                            Some(sw_id.clone()),
                             Some(lid.clone()),
-                            format!("switch '{from_n}' learned {src_mac} on VLAN {vid}"),
-                            serde_json::json!({ "mac": src_mac.to_string(), "vlan": vid }),
+                            format!("switch '{sw_id}' learned {src_mac} on port {in_if} (VLAN {vid})"),
+                            serde_json::json!({ "mac": src_mac.to_string(), "port": in_if, "vlan": vid }),
                         );
                     }
+                    if let Some(snr) = self.node_runtime.get_mut(&sw_id) {
+                        snr.packets_forwarded += 1;
+                        snr.bytes_rx += raw_frame.len() as u64;
+                        snr.bytes_tx += raw_frame.len() as u64;
+                    }
+                    let sw_pkt = self.capture_frame_at(
+                        sim_now_us,
+                        &sw_id,
+                        &from_if,
+                        PacketDirection::Forwarded,
+                        &raw_frame,
+                    );
+                    captured_ids.push(sw_pkt);
                 }
 
                 // Evaluate physical link impairments
-                match self.traverse_link(&link, from_n, &raw_frame) {
+                match self.traverse_link(&link, &from_n, &from_if, sim_now_us, &raw_frame) {
                     Ok((hop_lat_us, duplicated, reordered)) => {
                         total_latency_us = total_latency_us.saturating_add(hop_lat_us);
-                        self.clock.now_us = self.clock.now_us.saturating_add(hop_lat_us);
+                        sim_now_us = sim_now_us.saturating_add(hop_lat_us);
+                        if advance_clock {
+                            self.clock.now_us = sim_now_us;
+                        }
                         let peer_ep = link
-                            .peer_of(from_n, from_if)
+                            .peer_of(&from_n, &from_if)
                             .map(|ep| ep.to_string())
                             .unwrap_or_else(|| decision.next_l3_node.clone());
                         let mut extra = String::new();
                         if duplicated {
                             extra.push_str(" [duplicated]");
-                            let dup_id = self.capture_frame(
-                                from_n,
-                                from_if,
+                            let dup_id = self.capture_frame_at(
+                                sim_now_us,
+                                &from_n,
+                                &from_if,
                                 PacketDirection::Forwarded,
                                 &raw_frame,
                             );
@@ -1331,7 +1503,7 @@ impl SimulationEngine {
                             node_id: from_n.clone(),
                             interface: from_if.clone(),
                             link_id: Some(lid.clone()),
-                            timestamp_us: self.clock.now_us,
+                            timestamp_us: sim_now_us,
                             hop_latency_us: hop_lat_us,
                             action: "forwarded".into(),
                             detail: format!(
@@ -1344,14 +1516,14 @@ impl SimulationEngine {
                         step_num += 1;
                     }
                     Err((reason, msg)) => {
-                        self.record_node_drop(from_n);
+                        self.record_node_drop(&from_n);
                         self.total_dropped += 1;
                         hops.push(TraceHop {
                             step: step_num,
                             node_id: from_n.clone(),
                             interface: from_if.clone(),
                             link_id: Some(lid.clone()),
-                            timestamp_us: self.clock.now_us,
+                            timestamp_us: sim_now_us,
                             hop_latency_us: 0,
                             action: format!("dropped_{reason:?}").to_ascii_lowercase(),
                             detail: msg.clone(),
@@ -1365,7 +1537,7 @@ impl SimulationEngine {
                             total_latency_us,
                             hops,
                             reason,
-                            from_n,
+                            &from_n,
                             msg,
                             None,
                             captured_ids,
@@ -1375,7 +1547,8 @@ impl SimulationEngine {
             }
 
             // Capture RX on next L3 node interface
-            let rx_pkt_id = self.capture_frame(
+            let rx_pkt_id = self.capture_frame_at(
+                sim_now_us,
                 &decision.next_l3_node,
                 &decision.next_l3_interface,
                 PacketDirection::Inbound,
@@ -1412,43 +1585,81 @@ impl SimulationEngine {
         &mut self,
         link: &Link,
         from_node: &str,
+        from_iface: &str,
+        now_us: u64,
         frame: &[u8],
     ) -> Result<(u64, bool, bool), (DropReason, String)> {
         if !link.up {
             return Err((DropReason::LinkDown, format!("link '{}' is down", link.id)));
         }
 
+        // Enforce effective path MTU: link.mtu + both endpoint interface MTUs, accounting for 802.1Q tag
+        let egress_mtu = self
+            .topology
+            .node(from_node)
+            .and_then(|n| n.interface(from_iface))
+            .map(|i| i.mtu)
+            .unwrap_or(u16::MAX);
+        let peer_mtu = link
+            .peer_of(from_node, from_iface)
+            .and_then(|ep| {
+                self.topology
+                    .node(&ep.node)
+                    .and_then(|n| n.interface(&ep.interface))
+            })
+            .map(|i| i.mtu)
+            .unwrap_or(u16::MAX);
+        let effective_mtu = link.mtu.min(egress_mtu).min(peer_mtu);
+
+        let l2_hdr_len = if frame.len() >= 18 && frame[12..14] == [0x81, 0x00] {
+            18
+        } else {
+            14
+        };
+        let ip_len = frame.len().saturating_sub(l2_hdr_len);
+
+        let is_forward = from_node == link.source.node;
         let lr = self.link_runtime.entry(link.id.clone()).or_default();
 
-        // Enforce MTU (Ethernet frame minus 14-byte L2 header)
-        let ip_len = frame.len().saturating_sub(14);
-        if ip_len > link.mtu as usize {
+        if ip_len > effective_mtu as usize {
             lr.packets_dropped_mtu += 1;
             return Err((
                 DropReason::MtuExceeded,
                 format!(
-                    "packet payload {} bytes exceeds link '{}' MTU {} bytes",
-                    ip_len, link.id, link.mtu
+                    "packet payload {} bytes exceeds link '{}' effective MTU {} bytes",
+                    ip_len, link.id, effective_mtu
                 ),
             ));
         }
 
-        // Enforce queue size
-        if lr.busy_until_us > self.clock.now_us {
-            lr.queue_depth = lr.queue_depth.saturating_add(1);
-            if lr.queue_depth > link.queue_size {
-                lr.queue_depth = link.queue_size;
-                lr.packets_dropped_queue += 1;
-                return Err((
-                    DropReason::QueueFull,
-                    format!(
-                        "link '{}' FIFO queue full ({} packets)",
-                        link.id, link.queue_size
-                    ),
-                ));
-            }
+        // Full-duplex directional FIFO queue with real departure-time draining & burst absorption
+        let (dir_busy, dir_departures, dir_queued_bytes) = if is_forward {
+            (
+                &mut lr.fwd_busy_until_us,
+                &mut lr.fwd_departures_us,
+                &mut lr.fwd_queued_bytes,
+            )
         } else {
-            lr.queue_depth = 0;
+            (
+                &mut lr.rev_busy_until_us,
+                &mut lr.rev_departures_us,
+                &mut lr.rev_queued_bytes,
+            )
+        };
+        dir_departures.retain(|&dep| dep > now_us);
+        if dir_departures.is_empty() {
+            *dir_queued_bytes = 0;
+        }
+        if dir_departures.len() >= link.queue_size {
+            lr.queue_depth = lr.fwd_departures_us.len().max(lr.rev_departures_us.len());
+            lr.packets_dropped_queue += 1;
+            return Err((
+                DropReason::QueueFull,
+                format!(
+                    "link '{}' directional FIFO queue full ({} packets)",
+                    link.id, link.queue_size
+                ),
+            ));
         }
 
         let (bw, base_lat, jitter, loss) = link.directional_params(from_node);
@@ -1487,9 +1698,30 @@ impl SimulationEngine {
             lr.packets_reordered += 1;
         }
 
-        // Compute total hop delay: serialization + propagation + bounded Gaussian jitter + queuing
+        // Compute total hop delay: burst-aware queuing + serialization + propagation + jitter
         let ser_us = bw.serialization_delay_us(frame.len());
-        let queue_wait_us = lr.busy_until_us.saturating_sub(self.clock.now_us);
+        let burst_absorbed = link
+            .burst_capacity_bytes
+            .map(|b| dir_queued_bytes.saturating_add(frame.len()) <= b)
+            .unwrap_or(false);
+
+        let queue_wait_us = if burst_absorbed {
+            0
+        } else {
+            dir_busy.saturating_sub(now_us)
+        };
+        let new_busy = if burst_absorbed {
+            now_us.saturating_add(ser_us)
+        } else {
+            now_us.max(*dir_busy).saturating_add(ser_us)
+        };
+        *dir_busy = new_busy;
+        *dir_queued_bytes = dir_queued_bytes.saturating_add(frame.len());
+        dir_departures.push(new_busy);
+
+        lr.busy_until_us = lr.fwd_busy_until_us.max(lr.rev_busy_until_us);
+        lr.queue_depth = lr.fwd_departures_us.len().max(lr.rev_departures_us.len());
+
         let jitter_offset_us: i64 = if jitter.as_us() > 0 {
             let z = self.rng.bounded_gaussian() / 3.0; // scaled into [-1.0, 1.0]
             (z * jitter.as_us() as f64).round() as i64
@@ -1507,11 +1739,6 @@ impl SimulationEngine {
             .saturating_add(prop_us)
             .saturating_add(reorder_extra_us);
 
-        lr.busy_until_us = self
-            .clock
-            .now_us
-            .max(lr.busy_until_us)
-            .saturating_add(ser_us);
         lr.packets_transmitted += 1;
         lr.bytes_transmitted += frame.len() as u64;
         lr.last_observed_latency_us = total_hop_us;
@@ -1519,8 +1746,9 @@ impl SimulationEngine {
         Ok((total_hop_us, duplicated, reordered))
     }
 
-    fn capture_frame(
+    fn capture_frame_at(
         &mut self,
+        timestamp_us: u64,
         node_id: &str,
         iface: &str,
         direction: PacketDirection,
@@ -1528,7 +1756,7 @@ impl SimulationEngine {
     ) -> u64 {
         let id = self.next_packet_id;
         self.next_packet_id += 1;
-        let parsed = parse_ethernet_frame(id, self.clock.now_us, node_id, iface, direction, raw);
+        let parsed = parse_ethernet_frame(id, timestamp_us, node_id, iface, direction, raw);
         self.capture.push(parsed);
         id
     }
@@ -1561,6 +1789,7 @@ impl SimulationEngine {
             source_ip: src_ip,
             destination_node: dst_node,
             destination_ip: dst_ip,
+            destination_port: None,
             delivered: false,
             total_latency_us,
             hops,
@@ -1582,41 +1811,63 @@ impl SimulationEngine {
     ) -> WireResult<PingResult> {
         let count = count.clamp(1, 200);
         let mut rtts_ms = Vec::new();
-        let mut traces = Vec::new();
+        let mut probe_rtts_ms = Vec::with_capacity(count);
+        let mut traces = Vec::with_capacity(count);
         let mut target_ip = None;
 
-        for _ in 0..count {
-            let fwd = self.send_packet(PacketRequest {
-                source_node: source_node.to_string(),
-                destination: target.to_string(),
-                protocol: "icmp".into(),
-                dst_port: None,
-                src_port: None,
-                payload_bytes,
-                ttl: 64,
-                http_path: None,
-                dns_qname: None,
-            })?;
-            target_ip = fwd.destination_ip;
+        for idx in 0..count {
+            let mut fwd = self.send_packet_internal(
+                PacketRequest {
+                    source_node: source_node.to_string(),
+                    destination: target.to_string(),
+                    protocol: "icmp".into(),
+                    dst_port: None,
+                    src_port: None,
+                    payload_bytes,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                },
+                FrameOverride::None,
+                true,
+            )?;
+            target_ip = fwd.destination_ip.or(target_ip);
+            let mut probe_rtt = None;
             if fwd.delivered {
                 if let (Some(dst_n), Some(src_ip)) = (fwd.destination_node.clone(), fwd.source_ip) {
-                    let rev = self.send_packet(PacketRequest {
-                        source_node: dst_n,
-                        destination: src_ip.to_string(),
-                        protocol: "icmp".into(),
-                        dst_port: None,
-                        src_port: None,
-                        payload_bytes,
-                        ttl: 64,
-                        http_path: None,
-                        dns_qname: None,
-                    })?;
+                    let rev = self.send_packet_internal(
+                        PacketRequest {
+                            source_node: dst_n,
+                            destination: src_ip.to_string(),
+                            protocol: "icmp".into(),
+                            dst_port: None,
+                            src_port: None,
+                            payload_bytes,
+                            ttl: 64,
+                            http_path: None,
+                            dns_qname: None,
+                        },
+                        FrameOverride::IcmpEchoReply {
+                            seq: (idx + 1) as u16,
+                        },
+                        true,
+                    )?;
                     if rev.delivered {
                         let rtt_ms = (fwd.total_latency_us + rev.total_latency_us) as f64 / 1000.0;
                         rtts_ms.push(rtt_ms);
+                        probe_rtt = Some(rtt_ms);
+                    } else {
+                        fwd.delivered = false;
+                        fwd.drop_reason = rev.drop_reason;
+                        fwd.drop_node = rev.drop_node;
+                        fwd.drop_detail = Some(format!(
+                            "echo reply dropped: {}",
+                            rev.drop_detail.as_deref().unwrap_or("unreachable")
+                        ));
                     }
                 }
             }
+            probe_rtts_ms.push(probe_rtt);
             traces.push(fwd);
         }
 
@@ -1638,6 +1889,7 @@ impl SimulationEngine {
             received,
             loss_percent,
             rtts_ms,
+            probe_rtts_ms,
             min_ms: if received > 0 { min_ms } else { 0.0 },
             avg_ms,
             max_ms,
@@ -1645,7 +1897,7 @@ impl SimulationEngine {
         })
     }
 
-    /// Executes real TTL-incrementing traceroute probes (`ttl = 1..=max_hops`).
+    /// Executes real TTL-incrementing traceroute probes (`ttl = 1..=max_hops`) with actual return ICMP replies.
     pub fn traceroute(
         &mut self,
         source_node: &str,
@@ -1666,13 +1918,45 @@ impl SimulationEngine {
                 dns_qname: None,
             })?;
             if trace.delivered {
+                let mut rtt_ms = None;
+                let mut note = "destination reached".to_string();
+                if let (Some(dst_n), Some(src_ip)) =
+                    (trace.destination_node.clone(), trace.source_ip)
+                {
+                    let rev = self.send_packet_internal(
+                        PacketRequest {
+                            source_node: dst_n,
+                            destination: src_ip.to_string(),
+                            protocol: "icmp".into(),
+                            dst_port: None,
+                            src_port: None,
+                            payload_bytes: 32,
+                            ttl: 64,
+                            http_path: None,
+                            dns_qname: None,
+                        },
+                        FrameOverride::IcmpEchoReply {
+                            seq: u16::from(ttl),
+                        },
+                        true,
+                    )?;
+                    if rev.delivered {
+                        rtt_ms =
+                            Some((trace.total_latency_us + rev.total_latency_us) as f64 / 1000.0);
+                    } else {
+                        note = format!(
+                            "destination reached; reply dropped: {}",
+                            rev.drop_detail.as_deref().unwrap_or("unreachable")
+                        );
+                    }
+                }
                 out.push(TracerouteHop {
                     ttl,
                     node_id: trace.destination_node.clone(),
                     ip: trace.destination_ip,
-                    rtt_ms: Some((trace.total_latency_us as f64 * 2.0) / 1000.0),
+                    rtt_ms,
                     reached_destination: true,
-                    note: "destination reached".into(),
+                    note,
                 });
                 break;
             }
@@ -1680,14 +1964,37 @@ impl SimulationEngine {
             let hop_ip = drop_node
                 .as_deref()
                 .and_then(|nid| self.topology.primary_ip(nid));
-            let rtt = if trace.drop_reason == Some(DropReason::RoutingLoopTtlExpired) {
-                Some((trace.total_latency_us as f64 * 2.0) / 1000.0)
-            } else {
-                None
-            };
-            let note = trace
+            let mut rtt = None;
+            let mut note = trace
                 .drop_detail
                 .unwrap_or_else(|| format!("{:?}", trace.drop_reason));
+            if trace.drop_reason == Some(DropReason::RoutingLoopTtlExpired) {
+                if let (Some(ref dn), Some(src_ip)) = (&drop_node, trace.source_ip) {
+                    if let Ok(rev) = self.send_packet_internal(
+                        PacketRequest {
+                            source_node: dn.clone(),
+                            destination: src_ip.to_string(),
+                            protocol: "icmp".into(),
+                            dst_port: None,
+                            src_port: None,
+                            payload_bytes: 32,
+                            ttl: 64,
+                            http_path: None,
+                            dns_qname: None,
+                        },
+                        FrameOverride::IcmpTimeExceeded,
+                        true,
+                    ) {
+                        if rev.delivered {
+                            rtt = Some(
+                                (trace.total_latency_us + rev.total_latency_us) as f64 / 1000.0,
+                            );
+                        } else {
+                            note = format!("{note} (ICMP time-exceeded reply blocked)");
+                        }
+                    }
+                }
+            }
             out.push(TracerouteHop {
                 ttl,
                 node_id: drop_node,
@@ -1802,40 +2109,50 @@ impl SimulationEngine {
             });
         }
 
-        // Send real paired DNS response packet back (QR=1, matching txid, real rcode & answer count)
+        // Send real paired DNS response packet back through the topology (QR=1, matching txid, rcode & answers)
         let resolved = !answers.is_empty();
         let query_txid = (trace.trace_id & 0xffff) as u16;
         let query_sp = (40000 + (trace.trace_id % 20000)) as u16;
         let mut total_us = trace.total_latency_us;
-        if let (Some(src_ip), Some(dst_ip)) = (trace.source_ip, trace.destination_ip) {
-            if let Ok(rev) = self.send_packet(PacketRequest {
-                source_node: dns_id.clone(),
-                destination: src_ip.to_string(),
-                protocol: "udp".into(),
-                dst_port: Some(query_sp),
-                src_port: Some(53),
-                payload_bytes: 64,
-                ttl: 64,
-                http_path: None,
-                dns_qname: Some(qname.to_string()),
-            }) {
-                total_us = total_us.saturating_add(rev.total_latency_us);
-                if rev.delivered {
-                    let smac = MacAddress::deterministic(&dns_id, "eth0");
-                    let dmac = MacAddress::deterministic(source_node, "eth0");
-                    let rcode = if resolved { 0 } else { 3 }; // NOERROR vs NXDOMAIN
-                    let resp_dns = PacketBuilder::build_dns_payload_with_rcode(
-                        query_txid,
-                        true,
-                        qname,
-                        answers.len() as u16,
-                        rcode,
-                    );
-                    let resp_frame = PacketBuilder::build_udp(
-                        smac, dmac, None, dst_ip, src_ip, 64, 53, query_sp, &resp_dns,
-                    );
-                    self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &resp_frame);
-                }
+        if let Some(src_ip) = trace.source_ip {
+            let rcode = if resolved { 0 } else { 3 }; // NOERROR vs NXDOMAIN
+            let resp_dns = PacketBuilder::build_dns_payload_with_rcode(
+                query_txid,
+                true,
+                qname,
+                answers.len() as u16,
+                rcode,
+            );
+            let rev = self.send_packet_internal(
+                PacketRequest {
+                    source_node: dns_id.clone(),
+                    destination: src_ip.to_string(),
+                    protocol: "udp".into(),
+                    dst_port: Some(query_sp),
+                    src_port: Some(53),
+                    payload_bytes: resp_dns.len(),
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: Some(qname.to_string()),
+                },
+                FrameOverride::UdpCustom { payload: resp_dns },
+                true,
+            )?;
+            total_us = total_us.saturating_add(rev.total_latency_us);
+            if !rev.delivered {
+                return Ok(DnsLookupResult {
+                    source_node: source_node.to_string(),
+                    dns_server: Some(dns_id),
+                    qname: qname.to_string(),
+                    resolved: false,
+                    answers: vec![],
+                    latency_ms: total_us as f64 / 1000.0,
+                    error: Some(format!(
+                        "DNS response dropped: {}",
+                        rev.drop_detail.as_deref().unwrap_or("unreachable")
+                    )),
+                    trace: Some(rev),
+                });
             }
         }
         self.log_event(
@@ -1895,23 +2212,31 @@ impl SimulationEngine {
             }
         }
 
-        // 1. Ephemeral client port & TCP SYN -> HTTP GET / TLS ClientHello stream
+        // 1. Ephemeral client port & TCP 3-way handshake SYN -> SYN-ACK before application data
         let client_port = 49152 + (self.next_trace_id % 14000) as u16;
-        let syn_trace = self.send_packet(PacketRequest {
-            source_node: source_node.to_string(),
-            destination: resolved_target.clone(),
-            protocol: if port == 443 {
-                "https".into()
-            } else {
-                "http".into()
+        let syn_trace = self.send_packet_internal(
+            PacketRequest {
+                source_node: source_node.to_string(),
+                destination: resolved_target.clone(),
+                protocol: "tcp".into(),
+                dst_port: Some(port),
+                src_port: Some(client_port),
+                payload_bytes: 0,
+                ttl: 64,
+                http_path: None,
+                dns_qname: None,
             },
-            dst_port: Some(port),
-            src_port: Some(client_port),
-            payload_bytes: 120,
-            ttl: 64,
-            http_path: Some(path.to_string()),
-            dns_qname: Some(target.to_string()),
-        })?;
+            FrameOverride::TcpCustom {
+                flags: TcpFlags {
+                    syn: true,
+                    ..Default::default()
+                },
+                seq: 1000,
+                ack: 0,
+                payload: Vec::new(),
+            },
+            true,
+        )?;
 
         if !syn_trace.delivered {
             return Ok(HttpResponseResult {
@@ -1944,76 +2269,211 @@ impl SimulationEngine {
                 trace: Some(syn_trace),
             });
         };
+        // Respect any PortForward/DNAT translation that rewrote destination port
+        let service_port = syn_trace.destination_port.unwrap_or(port);
 
-        // Check if target is a LoadBalancer -> forward to a healthy backend
+        // Return SYN-ACK on actual path from destination node to client IP
+        let mut synack_us = syn_trace.total_latency_us;
+        if let Some(src_ip) = syn_trace.source_ip {
+            let synack = self.send_packet_internal(
+                PacketRequest {
+                    source_node: target_node_id.clone(),
+                    destination: src_ip.to_string(),
+                    protocol: "tcp".into(),
+                    dst_port: Some(client_port),
+                    src_port: Some(service_port),
+                    payload_bytes: 0,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                },
+                FrameOverride::TcpCustom {
+                    flags: TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..Default::default()
+                    },
+                    seq: 2000,
+                    ack: 1001,
+                    payload: Vec::new(),
+                },
+                true,
+            )?;
+            if !synack.delivered {
+                return Ok(HttpResponseResult {
+                    source_node: source_node.to_string(),
+                    target: target.to_string(),
+                    resolved_ip: syn_trace.destination_ip,
+                    status_code: None,
+                    body: None,
+                    backend_node: Some(target_node_id),
+                    total_time_ms: dns_latency_ms
+                        + (syn_trace.total_latency_us + synack.total_latency_us) as f64 / 1000.0,
+                    handshake_time_ms: 0.0,
+                    success: false,
+                    error: Some(format!(
+                        "TCP SYN-ACK dropped: {}",
+                        synack.drop_detail.as_deref().unwrap_or("unreachable")
+                    )),
+                    trace: Some(synack),
+                });
+            }
+            synack_us = synack.total_latency_us;
+        }
+        let handshake_ms = (syn_trace.total_latency_us + synack_us) as f64 / 1000.0;
+
+        // 2. Application HTTP GET / HTTPS TLS ClientHello request on the same 4-tuple
+        let req_trace = self.send_packet_internal(
+            PacketRequest {
+                source_node: source_node.to_string(),
+                destination: resolved_target.clone(),
+                protocol: if port == 443 {
+                    "https".into()
+                } else {
+                    "http".into()
+                },
+                dst_port: Some(port),
+                src_port: Some(client_port),
+                payload_bytes: 120,
+                ttl: 64,
+                http_path: Some(path.to_string()),
+                dns_qname: Some(target.to_string()),
+            },
+            FrameOverride::None,
+            true,
+        )?;
+        if !req_trace.delivered {
+            return Ok(HttpResponseResult {
+                source_node: source_node.to_string(),
+                target: target.to_string(),
+                resolved_ip: req_trace.destination_ip,
+                status_code: None,
+                body: None,
+                backend_node: Some(target_node_id),
+                total_time_ms: dns_latency_ms
+                    + handshake_ms
+                    + req_trace.total_latency_us as f64 / 1000.0,
+                handshake_time_ms: handshake_ms,
+                success: false,
+                error: req_trace.drop_detail.clone(),
+                trace: Some(req_trace),
+            });
+        }
+
+        // Check if target is a LoadBalancer -> forward to a healthy backend with active HTTP service
         let mut backend_extra_us = 0u64;
         if let Some(lb_node) = self.topology.node(&target_node_id).cloned() {
             for svc in &lb_node.services {
                 if let ServiceSpec::LoadBalancer {
                     listen_port,
                     backends,
+                    algorithm,
                     running,
                     ..
                 } = svc
                 {
-                    if *listen_port == port && *running && !backends.is_empty() {
-                        let cursor = self.lb_cursor.entry(target_node_id.clone()).or_insert(0);
-                        let mut picked = None;
-                        for attempt in 0..backends.len() {
-                            let idx = (*cursor + attempt) % backends.len();
-                            let cand = &backends[idx];
-                            if self.topology.node(cand).map(|n| n.enabled).unwrap_or(false) {
-                                picked = Some(cand.clone());
-                                *cursor = (idx + 1) % backends.len();
-                                break;
+                    if *listen_port == service_port && *running && !backends.is_empty() {
+                        let start_idx = match algorithm {
+                            LbAlgorithm::RoundRobin => {
+                                let cursor =
+                                    self.lb_cursor.entry(target_node_id.clone()).or_insert(0);
+                                let cur = *cursor % backends.len();
+                                *cursor = (cur + 1) % backends.len();
+                                cur
                             }
-                        }
-                        if let Some(backend) = picked {
+                            LbAlgorithm::IpHash => {
+                                let h = syn_trace
+                                    .source_ip
+                                    .map(|ip| {
+                                        ip.to_string()
+                                            .bytes()
+                                            .fold(0usize, |a, b| a.wrapping_add(b as usize))
+                                    })
+                                    .unwrap_or(0);
+                                h % backends.len()
+                            }
+                            LbAlgorithm::LeastConnections => (0..backends.len())
+                                .min_by_key(|&idx| {
+                                    self.node_runtime
+                                        .get(&backends[idx])
+                                        .map(|nr| nr.packets_rx)
+                                        .unwrap_or(0)
+                                })
+                                .unwrap_or(0),
+                        };
+
+                        let mut selected_backend: Option<(String, u64)> = None;
+                        let mut last_err: Option<String> = None;
+                        for attempt in 0..backends.len() {
+                            let idx = (start_idx + attempt) % backends.len();
+                            let cand = &backends[idx];
+                            let healthy = self
+                                .topology
+                                .node(cand)
+                                .map(|n| {
+                                    n.enabled
+                                        && n.services.iter().any(|s| {
+                                            matches!(s, ServiceSpec::Http { port: p, running: true, .. } if *p == service_port)
+                                        })
+                                })
+                                .unwrap_or(false);
+                            if !healthy {
+                                continue;
+                            }
                             let btrace = self.send_packet(PacketRequest {
                                 source_node: target_node_id.clone(),
-                                destination: backend.clone(),
+                                destination: cand.clone(),
                                 protocol: "http".into(),
-                                dst_port: Some(port),
+                                dst_port: Some(service_port),
                                 src_port: None,
                                 payload_bytes: 120,
                                 ttl: 64,
                                 http_path: Some(path.to_string()),
                                 dns_qname: None,
                             })?;
-                            if !btrace.delivered {
-                                return Ok(HttpResponseResult {
-                                    source_node: source_node.to_string(),
-                                    target: target.to_string(),
-                                    resolved_ip: syn_trace.destination_ip,
-                                    status_code: Some(502),
-                                    body: Some("502 Bad Gateway".into()),
-                                    backend_node: Some(backend),
-                                    total_time_ms: dns_latency_ms
-                                        + (syn_trace.total_latency_us + btrace.total_latency_us)
-                                            as f64
-                                            / 1000.0,
-                                    handshake_time_ms: syn_trace.total_latency_us as f64 / 500.0,
-                                    success: false,
-                                    error: btrace.drop_detail,
-                                    trace: Some(syn_trace),
-                                });
+                            if btrace.delivered {
+                                selected_backend =
+                                    Some((cand.clone(), btrace.total_latency_us * 2));
+                                break;
+                            } else {
+                                last_err = btrace.drop_detail;
                             }
-                            backend_extra_us = btrace.total_latency_us * 2;
+                        }
+
+                        if let Some((backend, extra_us)) = selected_backend {
+                            backend_extra_us = extra_us;
                             target_node_id = backend;
+                        } else if let Some(err) = last_err {
+                            return Ok(HttpResponseResult {
+                                source_node: source_node.to_string(),
+                                target: target.to_string(),
+                                resolved_ip: req_trace.destination_ip,
+                                status_code: Some(502),
+                                body: Some("502 Bad Gateway".into()),
+                                backend_node: None,
+                                total_time_ms: dns_latency_ms
+                                    + handshake_ms
+                                    + req_trace.total_latency_us as f64 / 1000.0,
+                                handshake_time_ms: handshake_ms,
+                                success: false,
+                                error: Some(err),
+                                trace: Some(req_trace),
+                            });
                         } else {
                             return Ok(HttpResponseResult {
                                 source_node: source_node.to_string(),
                                 target: target.to_string(),
-                                resolved_ip: syn_trace.destination_ip,
+                                resolved_ip: req_trace.destination_ip,
                                 status_code: Some(503),
                                 body: Some("503 Service Unavailable: no healthy backends".into()),
                                 backend_node: None,
                                 total_time_ms: dns_latency_ms
-                                    + syn_trace.total_latency_us as f64 / 1000.0,
-                                handshake_time_ms: syn_trace.total_latency_us as f64 / 500.0,
+                                    + handshake_ms
+                                    + req_trace.total_latency_us as f64 / 1000.0,
+                                handshake_time_ms: handshake_ms,
                                 success: false,
                                 error: Some("all load balancer backends unavailable".into()),
-                                trace: Some(syn_trace),
+                                trace: Some(req_trace),
                             });
                         }
                     }
@@ -2030,7 +2490,7 @@ impl SimulationEngine {
                     body,
                     response_delay_ms,
                     running,
-                } if *p == port && *running => {
+                } if *p == service_port && *running => {
                     Some((*status_code, body.clone(), *response_delay_ms))
                 }
                 _ => None,
@@ -2041,156 +2501,116 @@ impl SimulationEngine {
             return Ok(HttpResponseResult {
                 source_node: source_node.to_string(),
                 target: target.to_string(),
-                resolved_ip: syn_trace.destination_ip,
+                resolved_ip: req_trace.destination_ip,
                 status_code: None,
                 body: None,
                 backend_node: Some(target_node_id.clone()),
-                total_time_ms: dns_latency_ms + syn_trace.total_latency_us as f64 / 1000.0,
-                handshake_time_ms: syn_trace.total_latency_us as f64 / 500.0,
+                total_time_ms: dns_latency_ms
+                    + handshake_ms
+                    + req_trace.total_latency_us as f64 / 1000.0,
+                handshake_time_ms: handshake_ms,
                 success: false,
                 error: Some(format!(
-                    "connection refused: no running HTTP service on '{target_node_id}:{port}'"
+                    "connection refused: no running HTTP service on '{target_node_id}:{service_port}'"
                 )),
-                trace: Some(syn_trace),
+                trace: Some(req_trace),
             });
         };
 
-        // Return response packet to source using matching ephemeral client_port & full TCP lifecycle frames
-        let mut return_us = syn_trace.total_latency_us;
-        if let (Some(src_ip), Some(dst_ip)) = (syn_trace.source_ip, syn_trace.destination_ip) {
-            let reply_origin = syn_trace
+        // 3. Return HTTP response + graceful FIN-ACK over actual topology interfaces
+        let mut return_us = synack_us;
+        if let Some(src_ip) = req_trace.source_ip {
+            let reply_origin = req_trace
                 .destination_node
                 .clone()
                 .unwrap_or_else(|| target_node_id.clone());
-            let cmac = MacAddress::deterministic(source_node, "eth0");
-            let smac = MacAddress::deterministic(&reply_origin, "eth0");
-
-            // Emit SYN + SYN-ACK frames on matching 4-tuple so Packet Inspector TCP Stream Analysis tracks handshake
-            let syn_raw = PacketBuilder::build_tcp(
-                cmac,
-                smac,
-                None,
-                src_ip,
-                dst_ip,
-                64,
-                client_port,
-                port,
-                1000,
-                0,
-                TcpFlags {
-                    syn: true,
-                    ..Default::default()
-                },
-                &[],
+            let preview = &body[..body.len().min(256)];
+            let http_resp = format!(
+                "HTTP/1.1 {status_code} OK\r\nServer: nerowire-sim\r\nX-Backend: {target_node_id}\r\nContent-Length: {}\r\n\r\n{preview}",
+                body.len()
             );
-            let synack_raw = PacketBuilder::build_tcp(
-                smac,
-                cmac,
-                None,
-                dst_ip,
-                src_ip,
-                64,
-                port,
-                client_port,
-                2000,
-                1001,
-                TcpFlags {
-                    syn: true,
-                    ack: true,
-                    ..Default::default()
+            let rev = self.send_packet_internal(
+                PacketRequest {
+                    source_node: reply_origin,
+                    destination: src_ip.to_string(),
+                    protocol: "http".into(),
+                    dst_port: Some(client_port),
+                    src_port: Some(service_port),
+                    payload_bytes: http_resp.len(),
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
                 },
-                &[],
-            );
-            self.capture_frame(source_node, "eth0", PacketDirection::Outbound, &syn_raw);
-            self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &synack_raw);
-
-            if let Ok(rev) = self.send_packet(PacketRequest {
-                source_node: reply_origin.clone(),
-                destination: src_ip.to_string(),
-                protocol: "tcp".into(),
-                dst_port: Some(client_port),
-                src_port: Some(port),
-                payload_bytes: body.len().max(64),
-                ttl: 64,
-                http_path: None,
-                dns_qname: None,
-            }) {
-                if !rev.delivered {
-                    return Ok(HttpResponseResult {
-                        source_node: source_node.to_string(),
-                        target: target.to_string(),
-                        resolved_ip: syn_trace.destination_ip,
-                        status_code: None,
-                        body: None,
-                        backend_node: Some(target_node_id),
-                        total_time_ms: dns_latency_ms
-                            + (syn_trace.total_latency_us + rev.total_latency_us) as f64 / 1000.0,
-                        handshake_time_ms: syn_trace.total_latency_us as f64 / 500.0,
-                        success: false,
-                        error: Some(format!(
-                            "return HTTP response dropped: {}",
-                            rev.drop_detail.unwrap_or_default()
-                        )),
-                        trace: Some(syn_trace),
-                    });
-                }
-                return_us = rev.total_latency_us;
-                let preview = &body[..body.len().min(256)];
-                let http_resp = format!(
-                    "HTTP/1.1 {status_code} OK\r\nServer: nerowire-sim\r\nX-Backend: {target_node_id}\r\nContent-Length: {}\r\n\r\n{preview}",
-                    body.len()
-                );
-                let resp_raw = PacketBuilder::build_tcp(
-                    smac,
-                    cmac,
-                    None,
-                    dst_ip,
-                    src_ip,
-                    64,
-                    port,
-                    client_port,
-                    2001,
-                    1121,
-                    TcpFlags {
+                FrameOverride::TcpCustom {
+                    flags: TcpFlags {
                         psh: true,
                         ack: true,
                         ..Default::default()
                     },
-                    http_resp.as_bytes(),
-                );
-                let fin_raw = PacketBuilder::build_tcp(
-                    cmac,
-                    smac,
-                    None,
-                    src_ip,
-                    dst_ip,
-                    64,
-                    client_port,
-                    port,
-                    1121,
-                    2001 + http_resp.len() as u32,
-                    TcpFlags {
+                    seq: 2001,
+                    ack: 1121,
+                    payload: http_resp.as_bytes().to_vec(),
+                },
+                true,
+            )?;
+            if !rev.delivered {
+                return Ok(HttpResponseResult {
+                    source_node: source_node.to_string(),
+                    target: target.to_string(),
+                    resolved_ip: req_trace.destination_ip,
+                    status_code: None,
+                    body: None,
+                    backend_node: Some(target_node_id),
+                    total_time_ms: dns_latency_ms
+                        + handshake_ms
+                        + (req_trace.total_latency_us + rev.total_latency_us) as f64 / 1000.0,
+                    handshake_time_ms: handshake_ms,
+                    success: false,
+                    error: Some(format!(
+                        "return HTTP response dropped: {}",
+                        rev.drop_detail.unwrap_or_default()
+                    )),
+                    trace: Some(req_trace),
+                });
+            }
+            return_us = rev.total_latency_us;
+            let _ = self.send_packet_internal(
+                PacketRequest {
+                    source_node: source_node.to_string(),
+                    destination: resolved_target.clone(),
+                    protocol: "tcp".into(),
+                    dst_port: Some(port),
+                    src_port: Some(client_port),
+                    payload_bytes: 0,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                },
+                FrameOverride::TcpCustom {
+                    flags: TcpFlags {
                         fin: true,
                         ack: true,
                         ..Default::default()
                     },
-                    &[],
-                );
-                self.capture_frame(source_node, "eth0", PacketDirection::Inbound, &resp_raw);
-                self.capture_frame(source_node, "eth0", PacketDirection::Outbound, &fin_raw);
-            }
+                    seq: 1121,
+                    ack: 2001 + http_resp.len() as u32,
+                    payload: Vec::new(),
+                },
+                true,
+            );
         }
 
-        let handshake_ms = (syn_trace.total_latency_us + return_us) as f64 / 1000.0;
+        let tls_bonus_ms = if port == 443 { handshake_ms } else { 0.0 };
         let total_ms = dns_latency_ms
-            + handshake_ms * 2.0
-            + (backend_extra_us as f64 / 1000.0)
+            + handshake_ms
+            + tls_bonus_ms
+            + (req_trace.total_latency_us + return_us + backend_extra_us) as f64 / 1000.0
             + resp_delay_ms as f64;
 
         Ok(HttpResponseResult {
             source_node: source_node.to_string(),
             target: target.to_string(),
-            resolved_ip: syn_trace.destination_ip,
+            resolved_ip: req_trace.destination_ip,
             status_code: Some(status_code),
             body: Some(body),
             backend_node: Some(target_node_id),
@@ -2198,47 +2618,352 @@ impl SimulationEngine {
             handshake_time_ms: handshake_ms,
             success: (200..400).contains(&status_code),
             error: None,
-            trace: Some(syn_trace),
+            trace: Some(req_trace),
         })
     }
 
-    /// Simulates a DHCP lease negotiation from `client_node` to any running DHCP server.
+    /// Simulates a reachability-verified DHCP lease negotiation (`DISCOVER` -> `OFFER` -> `REQUEST` -> `ACK`),
+    /// enforcing L2 VLAN/link reachability or L3 relay reachability, respecting `pool_start..=pool_end`,
+    /// avoiding already-assigned/leased IPs, and applying the lease + default gateway to `client_node`.
     pub fn dhcp_request(&mut self, client_node: &str) -> WireResult<String> {
-        let mut dhcp_offer: Option<(String, IpAddr, IpAddr)> = None;
-        for n in &self.topology.nodes {
+        let client_ref = self
+            .topology
+            .node(client_node)
+            .ok_or_else(|| WireError::NotFound(format!("node '{client_node}' not found")))?
+            .clone();
+        if !client_ref.enabled {
+            return Err(WireError::InvalidInput(format!(
+                "node '{client_node}' is disabled"
+            )));
+        }
+        let client_iface = client_ref
+            .interfaces
+            .iter()
+            .find(|i| i.enabled)
+            .ok_or_else(|| {
+                WireError::InvalidInput(format!("node '{client_node}' has no active interfaces"))
+            })?
+            .name
+            .clone();
+
+        // Collect all nodes reachable in L2 same-VLAN broadcast domain from client's interfaces
+        let l2_domain = self.collect_l2_broadcast_domain(client_node);
+
+        // Find a reachable enabled node hosting a running DHCP server
+        let mut chosen: Option<(String, Ipv4Addr, Ipv4Addr, IpAddr, u8)> = None;
+        let nodes_snapshot = self.topology.nodes.clone();
+        for n in &nodes_snapshot {
             if !n.enabled {
                 continue;
             }
             for s in &n.services {
                 if let ServiceSpec::Dhcp {
                     pool_start: IpAddr::V4(start_v4),
+                    pool_end: IpAddr::V4(end_v4),
                     gateway,
                     running: true,
                     ..
                 } = s
                 {
-                    let offset = self.dhcp_leases.len() as u32;
-                    let leased = std::net::Ipv4Addr::from(u32::from(*start_v4) + offset);
-                    dhcp_offer = Some((n.id.clone(), IpAddr::V4(leased), *gateway));
+                    let reachable_l2 = l2_domain.contains(&n.id);
+                    let reachable_l3 = self
+                        .topology
+                        .primary_ip(&n.id)
+                        .and_then(|srv_ip| {
+                            RoutingEngine::lookup(
+                                &self.topology,
+                                &self.switch_state,
+                                client_node,
+                                srv_ip,
+                                1,
+                            )
+                        })
+                        .is_some();
+                    if reachable_l2 || reachable_l3 {
+                        let prefix_len = self
+                            .topology
+                            .nodes
+                            .iter()
+                            .flat_map(|node| node.interfaces.iter())
+                            .find_map(|i| {
+                                i.address
+                                    .filter(|c| c.contains(*gateway))
+                                    .map(|c| c.prefix_len())
+                            })
+                            .unwrap_or(24);
+                        chosen = Some((n.id.clone(), *start_v4, *end_v4, *gateway, prefix_len));
+                        break;
+                    }
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+
+        let Some((srv_id, start_v4, end_v4, gw, prefix_len)) = chosen else {
+            return Err(WireError::NotFound(
+                "no reachable running DHCP server found for this client segment".into(),
+            ));
+        };
+
+        // Reuse existing lease if client already holds one within [pool_start..=pool_end]
+        let existing_ip = self.dhcp_leases.get(client_node).and_then(|s| {
+            s.split('/')
+                .next()
+                .and_then(|ip_str| ip_str.parse::<Ipv4Addr>().ok())
+                .filter(|ip| {
+                    u32::from(*ip) >= u32::from(start_v4) && u32::from(*ip) <= u32::from(end_v4)
+                })
+        });
+
+        let leased_ip = if let Some(ip) = existing_ip {
+            ip
+        } else {
+            let mut in_use: HashSet<Ipv4Addr> = HashSet::new();
+            for n in &self.topology.nodes {
+                for i in &n.interfaces {
+                    if let Some(IpAddr::V4(v4)) = i.address.map(|c| c.addr()) {
+                        in_use.insert(v4);
+                    }
+                }
+            }
+            for (holder, lease) in &self.dhcp_leases {
+                if holder != client_node {
+                    if let Some(Ok(v4)) = lease.split('/').next().map(|x| x.parse::<Ipv4Addr>()) {
+                        in_use.insert(v4);
+                    }
+                }
+            }
+            let start_u = u32::from(start_v4);
+            let end_u = u32::from(end_v4).max(start_u);
+            let mut found = None;
+            for raw_u in start_u..=end_u {
+                let cand = Ipv4Addr::from(raw_u);
+                if !in_use.contains(&cand) {
+                    found = Some(cand);
                     break;
                 }
             }
-        }
-        let Some((srv_id, leased_ip, gw)) = dhcp_offer else {
-            return Err(WireError::NotFound(
-                "no running DHCP server found in topology".into(),
-            ));
+            found.ok_or_else(|| {
+                WireError::ResourceLimitExceeded(format!(
+                    "DHCP pool {start_v4}..={end_v4} on '{srv_id}' exhausted"
+                ))
+            })?
         };
-        self.dhcp_leases
-            .insert(client_node.to_string(), format!("{leased_ip}/24 via {gw}"));
+
+        // Emit real DHCP DISCOVER and DHCP ACK frames for Packet Inspector
+        let xid = (self.next_trace_id & 0xffff_ffff) as u32;
+        self.next_trace_id += 1;
+        let cmac = client_ref
+            .interface(&client_iface)
+            .and_then(|i| i.mac)
+            .unwrap_or_else(|| MacAddress::deterministic(client_node, &client_iface));
+        let srv_iface = self
+            .topology
+            .node(&srv_id)
+            .and_then(|n| n.interfaces.first().map(|i| i.name.clone()))
+            .unwrap_or_else(|| "eth0".into());
+        let smac = self
+            .topology
+            .node(&srv_id)
+            .and_then(|n| n.interface(&srv_iface))
+            .and_then(|i| i.mac)
+            .unwrap_or_else(|| MacAddress::deterministic(&srv_id, &srv_iface));
+        let srv_ip = self
+            .topology
+            .primary_ip(&srv_id)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+
+        let disc_payload = PacketBuilder::build_dhcp_payload(1, xid, 1, Ipv4Addr::UNSPECIFIED);
+        let disc_frame = PacketBuilder::build_udp(
+            cmac,
+            MacAddress::BROADCAST,
+            None,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::BROADCAST),
+            64,
+            68,
+            67,
+            &disc_payload,
+        );
+        self.capture_frame_at(
+            self.clock.now_us,
+            client_node,
+            &client_iface,
+            PacketDirection::Outbound,
+            &disc_frame,
+        );
+
+        let ack_payload = PacketBuilder::build_dhcp_payload(2, xid, 5, leased_ip);
+        let ack_frame = PacketBuilder::build_udp(
+            smac,
+            cmac,
+            None,
+            srv_ip,
+            IpAddr::V4(leased_ip),
+            64,
+            67,
+            68,
+            &ack_payload,
+        );
+        self.capture_frame_at(
+            self.clock.now_us,
+            client_node,
+            &client_iface,
+            PacketDirection::Inbound,
+            &ack_frame,
+        );
+
+        // Apply leased IP/CIDR + gateway default route to client node
+        let cidr_s = format!("{leased_ip}/{prefix_len}");
+        if let Ok(cidr) = cidr_s.parse::<CidrAddr>() {
+            let has_global_default = self.topology.routes.iter().any(|r| {
+                r.node == client_node && r.destination.prefix_len() == 0 && r.destination.is_ipv4()
+            });
+            if let Some(n) = self.topology.node_mut(client_node) {
+                if let Some(iface) = n.interface_mut(&client_iface) {
+                    iface.address = Some(cidr);
+                }
+                let has_default = has_global_default
+                    || n.routes
+                        .iter()
+                        .any(|r| r.destination.prefix_len() == 0 && r.destination.is_ipv4());
+                if !has_default && gw.is_ipv4() {
+                    if let Ok(def_cidr) = "0.0.0.0/0".parse::<CidrAddr>() {
+                        n.routes.push(RouteEntry {
+                            destination: def_cidr,
+                            gateway: Some(gw),
+                            interface: Some(client_iface.clone()),
+                            metric: 100,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.dhcp_leases.insert(
+            client_node.to_string(),
+            format!("{leased_ip}/{prefix_len} via {gw}"),
+        );
         self.log_event(
             "dhcp_lease",
             Some(client_node.to_string()),
             None,
-            format!("DHCP server '{srv_id}' leased {leased_ip} (gw {gw}) to '{client_node}'"),
+            format!("DHCP server '{srv_id}' leased {leased_ip}/{prefix_len} (gw {gw}) to '{client_node}'"),
             serde_json::json!({ "server": srv_id, "ip": leased_ip.to_string(), "gateway": gw.to_string() }),
         );
         Ok(format!("{leased_ip} (gateway {gw}, server {srv_id})"))
+    }
+
+    fn collect_l2_broadcast_domain(&self, start_node: &str) -> HashSet<String> {
+        let mut reachable = HashSet::new();
+        let Some(sn) = self.topology.node(start_node) else {
+            return reachable;
+        };
+        if !sn.enabled {
+            return reachable;
+        }
+        let mut visited_switches: HashSet<(String, u16)> = HashSet::new();
+        let mut queue: VecDeque<(String, String, Option<u16>)> = VecDeque::new();
+
+        for iface in &sn.interfaces {
+            if !iface.enabled || self.switch_state.is_port_blocked(start_node, &iface.name) {
+                continue;
+            }
+            if let Some(link) =
+                RoutingEngine::active_link_for(&self.topology, start_node, &iface.name)
+            {
+                if let Some(peer) = link.peer_of(start_node, &iface.name) {
+                    if let Some(pn) = self.topology.node(&peer.node) {
+                        if let Some(pi) = pn.interface(&peer.interface) {
+                            if pn.enabled
+                                && pi.enabled
+                                && !self
+                                    .switch_state
+                                    .is_port_blocked(&peer.node, &peer.interface)
+                            {
+                                reachable.insert(peer.node.clone());
+                                if pn.node_type.is_l2_switch() {
+                                    if let Some(vid) = SwitchState::ingress_vlan(pi, iface.vlan_id)
+                                    {
+                                        if visited_switches.insert((peer.node.clone(), vid)) {
+                                            queue.push_back((
+                                                peer.node.clone(),
+                                                peer.interface.clone(),
+                                                Some(vid),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some((sw_id, in_iface, maybe_vid)) = queue.pop_front() {
+            let Some(vid) = maybe_vid else {
+                continue;
+            };
+            let Some(sw_node) = self.topology.node(&sw_id) else {
+                continue;
+            };
+            for out_iface in &sw_node.interfaces {
+                if !out_iface.enabled
+                    || out_iface.name == in_iface
+                    || self.switch_state.is_port_blocked(&sw_id, &out_iface.name)
+                {
+                    continue;
+                }
+                let Some(egress_tag) = SwitchState::egress_allowed(out_iface, vid) else {
+                    continue;
+                };
+                let Some(link) =
+                    RoutingEngine::active_link_for(&self.topology, &sw_id, &out_iface.name)
+                else {
+                    continue;
+                };
+                let Some(peer) = link.peer_of(&sw_id, &out_iface.name) else {
+                    continue;
+                };
+                let Some(pnode) = self.topology.node(&peer.node) else {
+                    continue;
+                };
+                let Some(piface) = pnode.interface(&peer.interface) else {
+                    continue;
+                };
+                if !pnode.enabled
+                    || !piface.enabled
+                    || self
+                        .switch_state
+                        .is_port_blocked(&peer.node, &peer.interface)
+                {
+                    continue;
+                }
+                if pnode.node_type.is_l2_switch() {
+                    if let Some(next_vid) = SwitchState::ingress_vlan(piface, egress_tag) {
+                        if visited_switches.insert((peer.node.clone(), next_vid)) {
+                            reachable.insert(peer.node.clone());
+                            queue.push_back((
+                                peer.node.clone(),
+                                peer.interface.clone(),
+                                Some(next_vid),
+                            ));
+                        }
+                    }
+                } else {
+                    if let Some(pv) = piface.vlan_id {
+                        if pv != vid {
+                            continue;
+                        }
+                    }
+                    reachable.insert(peer.node.clone());
+                }
+            }
+        }
+        reachable
     }
 
     /// Returns a live telemetry snapshot derived strictly from real engine counters.
@@ -2331,12 +3056,13 @@ impl SimulationEngine {
         }
     }
 
-    /// Takes a complete Simulation Runtime Snapshot.
+    /// Takes a complete Simulation Runtime Snapshot (including RNG position, pending event queue, and counters).
     pub fn snapshot(&self) -> SimulationSnapshot {
         SimulationSnapshot {
             topology: self.topology.clone(),
             clock: self.clock,
             seed: self.rng.seed(),
+            rng_word_pos: self.rng.word_pos(),
             next_seq: self.next_seq,
             next_packet_id: self.next_packet_id,
             next_trace_id: self.next_trace_id,
@@ -2346,6 +3072,15 @@ impl SimulationEngine {
             node_runtime: self.node_runtime.clone(),
             dhcp_leases: self.dhcp_leases.clone(),
             event_log: self.event_log.clone(),
+            pending_events: self.queue.iter().cloned().collect(),
+            total_sent: self.total_sent,
+            total_delivered: self.total_delivered,
+            total_dropped: self.total_dropped,
+            lb_cursor: self
+                .lb_cursor
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
         }
     }
 
@@ -2353,7 +3088,7 @@ impl SimulationEngine {
     pub fn restore_snapshot(&mut self, snap: &SimulationSnapshot) {
         self.topology = snap.topology.clone();
         self.clock = snap.clock;
-        self.rng = DeterministicRng::new(snap.seed);
+        self.rng = DeterministicRng::from_seed_and_pos(snap.seed, snap.rng_word_pos);
         self.next_seq = snap.next_seq;
         self.next_packet_id = snap.next_packet_id;
         self.next_trace_id = snap.next_trace_id;
@@ -2363,6 +3098,18 @@ impl SimulationEngine {
         self.node_runtime = snap.node_runtime.clone();
         self.dhcp_leases = snap.dhcp_leases.clone();
         self.event_log = snap.event_log.clone();
+        self.queue.clear();
+        for ev in &snap.pending_events {
+            self.queue.push(ev.clone());
+        }
+        self.total_sent = snap.total_sent;
+        self.total_delivered = snap.total_delivered;
+        self.total_dropped = snap.total_dropped;
+        self.lb_cursor = snap
+            .lb_cursor
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         self.log_event(
             "snapshot_restored",
             None,
@@ -2421,9 +3168,27 @@ fn pick_matching_ip(node: &Node, target: IpAddr) -> Option<IpAddr> {
     None
 }
 
+enum FrameOverride {
+    None,
+    IcmpEchoReply {
+        seq: u16,
+    },
+    IcmpTimeExceeded,
+    TcpCustom {
+        flags: TcpFlags,
+        seq: u32,
+        ack: u32,
+        payload: Vec<u8>,
+    },
+    UdpCustom {
+        payload: Vec<u8>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_frame_for_request(
     req: &PacketRequest,
+    override_frame: &FrameOverride,
     src_mac: MacAddress,
     dst_mac: MacAddress,
     vlan: Option<u16>,
@@ -2438,6 +3203,43 @@ fn build_frame_for_request(
 ) -> Vec<u8> {
     let sp = src_port.unwrap_or(50000);
     let dp = dst_port.unwrap_or(80);
+    match override_frame {
+        FrameOverride::IcmpEchoReply { seq } => {
+            return PacketBuilder::build_icmp_echo(
+                src_mac,
+                dst_mac,
+                vlan,
+                src_ip,
+                dst_ip,
+                ttl,
+                true,
+                *seq,
+                payload_bytes.min(9200),
+            );
+        }
+        FrameOverride::IcmpTimeExceeded => {
+            return PacketBuilder::build_icmp_time_exceeded(
+                src_mac, dst_mac, vlan, src_ip, dst_ip, ttl,
+            );
+        }
+        FrameOverride::TcpCustom {
+            flags,
+            seq,
+            ack,
+            payload,
+        } => {
+            return PacketBuilder::build_tcp(
+                src_mac, dst_mac, vlan, src_ip, dst_ip, ttl, sp, dp, *seq, *ack, *flags, payload,
+            );
+        }
+        FrameOverride::UdpCustom { payload } => {
+            return PacketBuilder::build_udp(
+                src_mac, dst_mac, vlan, src_ip, dst_ip, ttl, sp, dp, payload,
+            );
+        }
+        FrameOverride::None => {}
+    }
+
     match req.protocol.to_ascii_lowercase().as_str() {
         "dns" => {
             let qname = req.dns_qname.as_deref().unwrap_or("service.local");
@@ -2498,7 +3300,7 @@ fn build_frame_for_request(
             )
         }
         "tcp" => {
-            let data = vec![0x41u8; payload_bytes.min(1400)];
+            let data = vec![0x41u8; payload_bytes.min(9200)];
             PacketBuilder::build_tcp(
                 src_mac,
                 dst_mac,
@@ -2518,7 +3320,7 @@ fn build_frame_for_request(
             )
         }
         "udp" | "quic" => {
-            let data = vec![0x55u8; payload_bytes.min(1400)];
+            let data = vec![0x55u8; payload_bytes.min(9200)];
             PacketBuilder::build_udp(src_mac, dst_mac, vlan, src_ip, dst_ip, ttl, sp, dp, &data)
         }
         _ => {
@@ -2532,7 +3334,7 @@ fn build_frame_for_request(
                 ttl,
                 false,
                 (trace_id & 0xffff) as u16,
-                payload_bytes.min(1400),
+                payload_bytes.min(9200),
             )
         }
     }
@@ -2688,6 +3490,82 @@ routes:
         assert_eq!(
             sim.topology.link("l1").unwrap().latency,
             SimDuration::from_ms(10)
+        );
+    }
+
+    #[test]
+    fn enforces_fifo_queue_burst_overflow_and_exact_snapshot_rng_replay() {
+        let mut topo = sample_topo();
+        if let Some(l1) = topo.link_mut("l1") {
+            l1.bandwidth = Bandwidth::from_mbps(10);
+            l1.latency = SimDuration::from_ms(50);
+            l1.queue_size = 2;
+            l1.burst_capacity_bytes = Some(200);
+        }
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+
+        // Snapshot before stochastic probes, run noisy trace twice after restoring snapshot
+        sim.set_link_conditions(
+            "l1",
+            None,
+            None,
+            Some(SimDuration::from_ms(5)),
+            Some(PacketLoss::from_percent(25.0).unwrap()),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let snap = sim.snapshot();
+        let first = sim.ping("client", "10.0.2.2", 12, 64).unwrap();
+        sim.restore_snapshot(&snap);
+        let replay = sim.ping("client", "10.0.2.2", 12, 64).unwrap();
+        assert_eq!(first.received, replay.received);
+        assert_eq!(first.probe_rtts_ms, replay.probe_rtts_ms);
+
+        // Tight queue/burst drop under sustained burst load
+        sim.set_link_conditions(
+            "l1",
+            None,
+            None,
+            None,
+            Some(PacketLoss::ZERO),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        if let Some(l1) = sim.topology.link_mut("l1") {
+            l1.queue_size = 1;
+            l1.burst_capacity_bytes = Some(200);
+        }
+        let mut burst_drops = 0;
+        for _ in 0..8 {
+            let tr = sim
+                .send_packet_burst(PacketRequest {
+                    source_node: "client".into(),
+                    destination: "10.0.2.2".into(),
+                    protocol: "udp".into(),
+                    dst_port: Some(9000),
+                    src_port: None,
+                    payload_bytes: 1200,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                })
+                .unwrap();
+            if !tr.delivered && tr.drop_reason == Some(DropReason::QueueFull) {
+                burst_drops += 1;
+            }
+        }
+        assert!(
+            burst_drops > 0,
+            "expected burst capacity / queue_size=1 to drop tail packets cleanly"
         );
     }
 }

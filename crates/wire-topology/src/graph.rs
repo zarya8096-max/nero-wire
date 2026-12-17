@@ -39,6 +39,7 @@ pub struct GraphSummary {
 #[derive(Debug, Clone)]
 pub struct TopologyGraph {
     adj: HashMap<String, Vec<Edge>>,
+    can_transit: HashMap<String, bool>,
     nodes: Vec<String>,
     link_count: usize,
 }
@@ -46,21 +47,30 @@ pub struct TopologyGraph {
 impl TopologyGraph {
     pub fn from_topology(topo: &Topology) -> Self {
         let mut adj: HashMap<String, Vec<Edge>> = HashMap::new();
+        let mut can_transit: HashMap<String, bool> = HashMap::with_capacity(topo.nodes.len());
         let mut nodes = Vec::with_capacity(topo.nodes.len());
         for n in &topo.nodes {
             nodes.push(n.id.clone());
             adj.entry(n.id.clone()).or_default();
+            can_transit.insert(
+                n.id.clone(),
+                n.node_type.forwards_l3() || n.node_type.is_l2_switch(),
+            );
         }
         for l in &topo.links {
-            let src_enabled = topo
-                .node(&l.source.node)
-                .map(|n| n.enabled)
+            let src_node = topo.node(&l.source.node);
+            let dst_node = topo.node(&l.target.node);
+            let src_enabled = src_node.map(|n| n.enabled).unwrap_or(false);
+            let dst_enabled = dst_node.map(|n| n.enabled).unwrap_or(false);
+            let src_if_enabled = src_node
+                .and_then(|n| n.interface(&l.source.interface))
+                .map(|i| i.enabled)
                 .unwrap_or(false);
-            let dst_enabled = topo
-                .node(&l.target.node)
-                .map(|n| n.enabled)
+            let dst_if_enabled = dst_node
+                .and_then(|n| n.interface(&l.target.interface))
+                .map(|i| i.enabled)
                 .unwrap_or(false);
-            let active = l.up && src_enabled && dst_enabled;
+            let active = l.up && src_enabled && dst_enabled && src_if_enabled && dst_if_enabled;
             let (bw_fwd, lat_fwd, _, _) = l.directional_params(&l.source.node);
             let (bw_rev, lat_rev, _, _) = l.directional_params(&l.target.node);
             adj.entry(l.source.node.clone()).or_default().push(Edge {
@@ -80,6 +90,7 @@ impl TopologyGraph {
         }
         Self {
             adj,
+            can_transit,
             nodes,
             link_count: topo.links.len(),
         }
@@ -121,6 +132,9 @@ impl TopologyGraph {
                 break;
             }
             if cost > *dist.get(&node).unwrap_or(&u64::MAX) {
+                continue;
+            }
+            if node != src && !self.can_transit.get(&node).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(edges) = self.adj.get(&node) {
@@ -224,6 +238,9 @@ impl TopologyGraph {
                 total_latency_us: lat_acc,
                 bottleneck_bandwidth_bps: if bw_min == u64::MAX { 0 } else { bw_min },
             });
+            return;
+        }
+        if !cur_links.is_empty() && !self.can_transit.get(cur).copied().unwrap_or(false) {
             return;
         }
         if cur_links.len() >= max_hops {

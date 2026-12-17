@@ -225,7 +225,7 @@ export const TopologyCanvas: React.FC<Props> = ({
             <button className="btn" style={{ padding: "1px 5px" }} onClick={() => onSetConnectFrom(null)}>{tr.esc}</button>
           </span>
         )}
-        {errorMessage && <span className="pill err" style={{ marginLeft: "auto" }}>{errorMessage}</span>}
+        {errorMessage && <span className="pill err" style={{ marginInlineStart: "auto" }}>{errorMessage}</span>}
       </div>
 
       {/* SCHEMATIC STAGE */}
@@ -452,7 +452,8 @@ export const TopologyCanvas: React.FC<Props> = ({
                 const nm = metrics?.nodes.find((m) => m.node_id === node.id);
                 const isDropNode = activeTrace && !activeTrace.delivered && activeTrace.drop_node === node.id;
                 const isActiveHopNode = activeHop?.node_id === node.id;
-                const primaryIp = node.interfaces[0]?.address ?? node.interfaces[0]?.ipv6_address ?? "L2 / unassigned";
+                const firstWithIp = node.interfaces.find((i) => i.address || i.ipv6_address);
+                const primaryIp = firstWithIp?.address ?? firstWithIp?.ipv6_address ?? "L2 / unassigned";
                 const border = isDropNode
                   ? "var(--err)"
                   : isActiveHopNode
@@ -471,7 +472,11 @@ export const TopologyCanvas: React.FC<Props> = ({
                     onMouseDown={(e) => {
                       e.stopPropagation();
                       if (connectFromNode) {
-                        onConnectPair(connectFromNode, node.id);
+                        if (connectFromNode === node.id) {
+                          onSetConnectFrom(null);
+                        } else {
+                          onConnectPair(connectFromNode, node.id);
+                        }
                         return;
                       }
                       if (tool === "connect") {
@@ -588,40 +593,47 @@ export const TopologyCanvas: React.FC<Props> = ({
         )}
 
         {/* MINIMAP */}
-        {topology && topology.nodes.length > 0 && (
-          <svg className="minimap" viewBox="0 0 920 560">
-            {topology.links.map((l) => {
-              const a = nodeCoords.get(l.source.split(":")[0]);
-              const b = nodeCoords.get(l.target.split(":")[0]);
-              if (!a || !b) return null;
-              return (
-                <line
-                  key={l.id}
-                  x1={a.x}
-                  y1={a.y}
-                  x2={b.x}
-                  y2={b.y}
-                  stroke={l.up ? "#526175" : "#ef4444"}
-                  strokeWidth="4"
-                />
-              );
-            })}
-            {topology.nodes.map((n) => {
-              const p = nodeCoords.get(n.id) ?? { x: 100, y: 100 };
-              return (
-                <rect
-                  key={n.id}
-                  x={p.x - 14}
-                  y={p.y - 9}
-                  width="28"
-                  height="18"
-                  rx="3"
-                  fill={selectedNodes.includes(n.id) ? "#22d3ee" : deviceAccentColor(n.type)}
-                />
-              );
-            })}
-          </svg>
-        )}
+        {topology && topology.nodes.length > 0 && (() => {
+          const coords = topology.nodes.map((n) => nodeCoords.get(n.id) ?? { x: 100, y: 100 });
+          const minX = Math.min(0, ...coords.map((p) => p.x - 90));
+          const minY = Math.min(0, ...coords.map((p) => p.y - 70));
+          const maxX = Math.max(920, ...coords.map((p) => p.x + 90));
+          const maxY = Math.max(560, ...coords.map((p) => p.y + 70));
+          return (
+            <svg className="minimap" viewBox={`${minX} ${minY} ${maxX - minX} ${maxY - minY}`}>
+              {topology.links.map((l) => {
+                const a = nodeCoords.get(l.source.split(":")[0]);
+                const b = nodeCoords.get(l.target.split(":")[0]);
+                if (!a || !b) return null;
+                return (
+                  <line
+                    key={l.id}
+                    x1={a.x}
+                    y1={a.y}
+                    x2={b.x}
+                    y2={b.y}
+                    stroke={l.up ? "#526175" : "#ef4444"}
+                    strokeWidth="4"
+                  />
+                );
+              })}
+              {topology.nodes.map((n) => {
+                const p = nodeCoords.get(n.id) ?? { x: 100, y: 100 };
+                return (
+                  <rect
+                    key={n.id}
+                    x={p.x - 14}
+                    y={p.y - 9}
+                    width="28"
+                    height="18"
+                    rx="3"
+                    fill={selectedNodes.includes(n.id) ? "#22d3ee" : deviceAccentColor(n.type)}
+                  />
+                );
+              })}
+            </svg>
+          );
+        })()}
 
         {/* CONTEXT MENU */}
         {ctxMenu && (

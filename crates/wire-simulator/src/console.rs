@@ -272,6 +272,17 @@ fn handle_ip_cmd(
                 if let Some(n) = engine.topology.node_mut(node_id) {
                     if let Some(iface) = n.interface_mut(ifname) {
                         iface.enabled = enable;
+                        engine.switch_state.detect_and_block_loops(&engine.topology);
+                        engine.log_event(
+                            "interface_state",
+                            Some(node_id.to_string()),
+                            None,
+                            format!(
+                                "interface {node_id}:{ifname} set {}",
+                                if enable { "UP" } else { "DOWN" }
+                            ),
+                            serde_json::json!({ "interface": ifname, "enabled": enable }),
+                        );
                         return (
                             0,
                             format!(
@@ -314,8 +325,19 @@ fn handle_ip_cmd(
         Some("neigh") | Some("n") => (0, render_arp(engine, node_id, node), String::new()),
         Some("route") | Some("r") => {
             if args.get(1).copied() == Some("add") && args.len() >= 5 && args[3] == "via" {
+                let Ok(gw) = args[4].parse::<IpAddr>() else {
+                    return (
+                        2,
+                        String::new(),
+                        format!("ip route: invalid gateway '{}'\n", args[4]),
+                    );
+                };
                 let cidr_s = if args[2] == "default" {
-                    "0.0.0.0/0"
+                    if gw.is_ipv6() {
+                        "::/0"
+                    } else {
+                        "0.0.0.0/0"
+                    }
                 } else {
                     args[2]
                 };
@@ -326,13 +348,20 @@ fn handle_ip_cmd(
                         format!("ip route: invalid CIDR '{cidr_s}'\n"),
                     );
                 };
-                let Ok(gw) = args[4].parse::<IpAddr>() else {
+                if dest.is_ipv4() != gw.is_ipv4() {
                     return (
                         2,
                         String::new(),
-                        format!("ip route: invalid gateway '{}'\n", args[4]),
+                        format!("ip route: address family mismatch between {dest} and {gw}\n"),
                     );
-                };
+                }
+                let dev_iface = args.windows(2).find_map(|w| {
+                    if w[0] == "dev" {
+                        Some(w[1].to_string())
+                    } else {
+                        None
+                    }
+                });
                 let metric = args
                     .windows(2)
                     .find_map(|w| {
@@ -347,7 +376,7 @@ fn handle_ip_cmd(
                     n.routes.push(RouteEntry {
                         destination: dest,
                         gateway: Some(gw),
-                        interface: None,
+                        interface: dev_iface,
                         metric,
                     });
                     return (
@@ -425,20 +454,121 @@ fn handle_ip_cmd(
 }
 
 fn render_arp(engine: &SimulationEngine, node_id: &str, node: &wire_topology::Node) -> String {
+    use crate::router::RoutingEngine;
+    use crate::switch::SwitchState;
+    use std::collections::{HashSet, VecDeque};
+
     let mut out = String::from("Address                  HWaddress           Iface    State\n");
-    for link in &engine.topology.links {
-        if !link.up {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for iface in &node.interfaces {
+        if !iface.enabled || engine.switch_state.is_port_blocked(node_id, &iface.name) {
             continue;
         }
-        for iface in &node.interfaces {
-            if let Some(peer) = link.peer_of(node_id, &iface.name) {
-                if let Some(pn) = engine.topology.node(&peer.node) {
-                    if let Some(pi) = pn.interface(&peer.interface) {
-                        let ip_s = pi
-                            .address
-                            .map(|a| a.addr().to_string())
-                            .unwrap_or_else(|| "-".into());
-                        let mac_s = pi.mac.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+        let Some(first_link) =
+            RoutingEngine::active_link_for(&engine.topology, node_id, &iface.name)
+        else {
+            continue;
+        };
+        let Some(first_peer) = first_link.peer_of(node_id, &iface.name) else {
+            continue;
+        };
+        let Some(first_pn) = engine.topology.node(&first_peer.node) else {
+            continue;
+        };
+        let Some(first_pi) = first_pn.interface(&first_peer.interface) else {
+            continue;
+        };
+        if !first_pn.enabled
+            || !first_pi.enabled
+            || engine
+                .switch_state
+                .is_port_blocked(&first_peer.node, &first_peer.interface)
+        {
+            continue;
+        }
+
+        if !first_pn.node_type.is_l2_switch() {
+            let ip_s = first_pi
+                .address
+                .map(|a| a.addr().to_string())
+                .or_else(|| first_pi.ipv6_address.map(|a| a.addr().to_string()))
+                .unwrap_or_else(|| "-".into());
+            let mac_s = first_pi
+                .mac
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".into());
+            if seen.insert((ip_s.clone(), iface.name.clone())) {
+                out.push_str(&format!(
+                    "{:<24} {:<19} {:<8} REACHABLE\n",
+                    ip_s, mac_s, iface.name
+                ));
+            }
+            continue;
+        }
+
+        let Some(start_vid) = SwitchState::ingress_vlan(first_pi, iface.vlan_id) else {
+            continue;
+        };
+        let mut visited_sw: HashSet<String> = HashSet::new();
+        visited_sw.insert(node_id.to_string());
+        visited_sw.insert(first_peer.node.clone());
+        let mut queue = VecDeque::new();
+        queue.push_back((
+            first_peer.node.clone(),
+            first_peer.interface.clone(),
+            start_vid,
+        ));
+
+        while let Some((sw_id, in_if, vid)) = queue.pop_front() {
+            let Some(sw_node) = engine.topology.node(&sw_id) else {
+                continue;
+            };
+            for out_if in &sw_node.interfaces {
+                if !out_if.enabled
+                    || out_if.name == in_if
+                    || engine.switch_state.is_port_blocked(&sw_id, &out_if.name)
+                {
+                    continue;
+                }
+                let Some(egress_tag) = SwitchState::egress_allowed(out_if, vid) else {
+                    continue;
+                };
+                let Some(link) =
+                    RoutingEngine::active_link_for(&engine.topology, &sw_id, &out_if.name)
+                else {
+                    continue;
+                };
+                let Some(peer) = link.peer_of(&sw_id, &out_if.name) else {
+                    continue;
+                };
+                let Some(pn) = engine.topology.node(&peer.node) else {
+                    continue;
+                };
+                let Some(pi) = pn.interface(&peer.interface) else {
+                    continue;
+                };
+                if !pn.enabled
+                    || !pi.enabled
+                    || (pn.node_type.is_l2_switch()
+                        && engine
+                            .switch_state
+                            .is_port_blocked(&peer.node, &peer.interface))
+                {
+                    continue;
+                }
+                if pn.node_type.is_l2_switch() && visited_sw.insert(peer.node.clone()) {
+                    if let Some(next_vid) = SwitchState::ingress_vlan(pi, egress_tag) {
+                        queue.push_back((peer.node.clone(), peer.interface.clone(), next_vid));
+                    }
+                } else if pi.vlan_id.map(|v| v == vid).unwrap_or(true) {
+                    let ip_s = pi
+                        .address
+                        .map(|a| a.addr().to_string())
+                        .or_else(|| pi.ipv6_address.map(|a| a.addr().to_string()))
+                        .unwrap_or_else(|| "-".into());
+                    let mac_s = pi.mac.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+                    if seen.insert((ip_s.clone(), iface.name.clone())) {
                         out.push_str(&format!(
                             "{:<24} {:<19} {:<8} REACHABLE\n",
                             ip_s, mac_s, iface.name
@@ -487,16 +617,24 @@ fn handle_ping(
                         .unwrap_or_else(|| "unresolved".into())
                 );
                 for (idx, tr) in res.traces.iter().enumerate() {
+                    let probe_rtt = res.probe_rtts_ms.get(idx).copied().flatten();
                     if tr.delivered {
-                        let rtt = res.rtts_ms.get(idx).copied().unwrap_or(0.0);
-                        out.push_str(&format!(
-                            "{size} bytes from {}: icmp_seq={} time={:.2} ms\n",
-                            tr.destination_ip
-                                .map(|i| i.to_string())
-                                .unwrap_or_else(|| tgt.into()),
-                            idx + 1,
-                            rtt
-                        ));
+                        if let Some(rtt) = probe_rtt {
+                            out.push_str(&format!(
+                                "{size} bytes from {}: icmp_seq={} time={:.2} ms\n",
+                                tr.destination_ip
+                                    .map(|i| i.to_string())
+                                    .unwrap_or_else(|| tgt.into()),
+                                idx + 1,
+                                rtt
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "Request timeout / reply dropped for icmp_seq={}: {}\n",
+                                idx + 1,
+                                tr.drop_detail.as_deref().unwrap_or("reply unreachable")
+                            ));
+                        }
                     } else {
                         out.push_str(&format!(
                             "Request timeout / dropped for icmp_seq={}: {}\n",
@@ -655,44 +793,90 @@ fn handle_nc(engine: &mut SimulationEngine, node_id: &str, args: &[&str]) -> (i3
         );
     };
     let proto = if udp { "udp" } else { "tcp" };
+    let sp = 42000u16;
     match engine.send_packet(PacketRequest {
         source_node: node_id.into(),
         destination: host.into(),
         protocol: proto.into(),
         dst_port: Some(port),
-        src_port: None,
+        src_port: Some(sp),
         payload_bytes: 32,
         ttl: 64,
         http_path: None,
         dns_qname: None,
     }) {
         Ok(tr) if tr.delivered => {
-            // Check whether a listening service matches this port on target node
-            let dst_node = tr
-                .destination_node
+            // Check whether a listening service matches the effective (post-DNAT) port on target node
+            let effective_port = tr.destination_port.unwrap_or(port);
+            let dst_node_id = tr.destination_node.clone();
+            let dst_node = dst_node_id
                 .as_deref()
                 .and_then(|id| engine.topology.node(id));
-            let listening_kind = dst_node.and_then(|n| {
+            let listening_kind: Option<String> = dst_node.and_then(|n| {
                 n.services.iter().find_map(|s| {
                     if !s.is_running() {
                         return None;
                     }
                     match s {
-                        ServiceSpec::Http { port: p, .. } if *p == port => Some("http"),
-                        ServiceSpec::LoadBalancer { listen_port: p, .. } if *p == port => {
-                            Some("load_balancer")
+                        ServiceSpec::Http { port: p, .. } if !udp && *p == effective_port => {
+                            Some("http".to_string())
                         }
-                        ServiceSpec::Dns { port: p, .. } if *p == port => Some("dns"),
-                        ServiceSpec::Vpn { listen_port: p, .. } if *p == port => Some("vpn"),
-                        ServiceSpec::Proxy { listen_port: p, .. } if *p == port => Some("proxy"),
-                        ServiceSpec::Custom { port: p, name, .. } if *p == Some(port) => {
-                            Some(name.as_str())
+                        ServiceSpec::LoadBalancer { listen_port: p, .. }
+                            if !udp && *p == effective_port =>
+                        {
+                            Some("load_balancer".to_string())
+                        }
+                        ServiceSpec::Database { port: p, .. } if !udp && *p == effective_port => {
+                            Some("database".to_string())
+                        }
+                        ServiceSpec::Dns { port: p, .. } if *p == effective_port => {
+                            Some("dns".to_string())
+                        }
+                        ServiceSpec::Dhcp { .. } if udp && effective_port == 67 => {
+                            Some("dhcp".to_string())
+                        }
+                        ServiceSpec::Vpn { listen_port: p, .. } if *p == effective_port => {
+                            Some("vpn".to_string())
+                        }
+                        ServiceSpec::Proxy { listen_port: p, .. }
+                            if !udp && *p == effective_port =>
+                        {
+                            Some("proxy".to_string())
+                        }
+                        ServiceSpec::Custom { port: p, name, .. } if *p == Some(effective_port) => {
+                            Some(name.clone())
                         }
                         _ => None,
                     }
                 })
             });
-            let rtt_ms = (tr.total_latency_us as f64 * 2.0) / 1000.0;
+            let mut rtt_ms = (tr.total_latency_us as f64 * 2.0) / 1000.0;
+            if let (Some(ref dn), Some(src_ip)) = (&dst_node_id, tr.source_ip) {
+                if let Ok(rev) = engine.send_packet(PacketRequest {
+                    source_node: dn.clone(),
+                    destination: src_ip.to_string(),
+                    protocol: proto.into(),
+                    dst_port: Some(sp),
+                    src_port: Some(effective_port),
+                    payload_bytes: 32,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                }) {
+                    if !rev.delivered {
+                        return (
+                            1,
+                            String::new(),
+                            format!(
+                                "nc: return path from {host} port {port} ({proto}) blocked at {}: {}\n",
+                                rev.drop_node.as_deref().unwrap_or("network"),
+                                rev.drop_detail.as_deref().unwrap_or("unreachable")
+                            ),
+                        );
+                    }
+                    rtt_ms = (tr.total_latency_us + rev.total_latency_us) as f64 / 1000.0;
+                }
+            }
             if let Some(svc) = listening_kind {
                 (
                     0,
@@ -789,16 +973,35 @@ fn handle_iperf3(
         for h in &tr.hops {
             if let Some(ref lid) = h.link_id {
                 if let Some(l) = engine.topology.link(lid) {
-                    if l.bandwidth.bps() < min_bw_bps {
-                        min_bw_bps = l.bandwidth.bps();
+                    let dir_bps = l.directional_params(&h.node_id).0.bps();
+                    if dir_bps < min_bw_bps {
+                        min_bw_bps = dir_bps;
                         bottleneck = l.id.clone();
                     }
                 }
             }
         }
         if tr.delivered {
+            let mut rtt_us = tr.total_latency_us * 2;
+            if let (Some(ref dn), Some(src_ip)) = (&tr.destination_node, tr.source_ip) {
+                if let Ok(rev) = engine.send_packet(PacketRequest {
+                    source_node: dn.clone(),
+                    destination: src_ip.to_string(),
+                    protocol: if udp { "udp" } else { "tcp" }.into(),
+                    dst_port: None,
+                    src_port: Some(5201),
+                    payload_bytes: 64,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                }) {
+                    if rev.delivered {
+                        rtt_us = tr.total_latency_us + rev.total_latency_us;
+                    }
+                }
+            }
             delivered += 1;
-            rtts.push((tr.total_latency_us as f64 * 2.0) / 1000.0);
+            rtts.push(rtt_us as f64 / 1000.0);
         }
     }
 
@@ -854,6 +1057,7 @@ fn handle_tcpdump(
     args: &[&str],
 ) -> (i32, String, String) {
     let mut limit = 25usize;
+    let mut iface_filter: Option<&str> = None;
     let mut extra_filter = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -862,12 +1066,12 @@ fn handle_tcpdump(
                 limit = args[i + 1].parse().unwrap_or(25).clamp(1, 200);
                 i += 2;
             }
-            "-i" | "-n" | "-nn" | "-v" => {
-                if args[i] == "-i" && i + 1 < args.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+            "-i" if i + 1 < args.len() => {
+                iface_filter = Some(args[i + 1]);
+                i += 2;
+            }
+            "-n" | "-nn" | "-v" => {
+                i += 1;
             }
             other => {
                 extra_filter.push(other);
@@ -875,11 +1079,13 @@ fn handle_tcpdump(
             }
         }
     }
-    let filter_str = if extra_filter.is_empty() {
-        format!("node == {node_id}")
-    } else {
-        format!("node == {node_id} && ({})", extra_filter.join(" "))
-    };
+    let mut filter_str = format!("node == {node_id}");
+    if let Some(ifn) = iface_filter {
+        filter_str.push_str(&format!(" && interface == {ifn}"));
+    }
+    if !extra_filter.is_empty() {
+        filter_str.push_str(&format!(" && ({})", extra_filter.join(" ")));
+    }
     match engine.capture.query(Some(&filter_str), 0, limit) {
         Ok(res) => {
             let mut out = format!(
@@ -940,7 +1146,12 @@ fn handle_dig(
                 res.latency_ms
             );
             for a in &res.answers {
-                out.push_str(&format!("{q}.  60  IN  A  {a}\n"));
+                let rr_type = if a.parse::<IpAddr>().map(|ip| ip.is_ipv6()).unwrap_or(false) {
+                    "AAAA"
+                } else {
+                    "A"
+                };
+                out.push_str(&format!("{q}.  60  IN  {rr_type}  {a}\n"));
             }
             Ok((0, out, String::new()))
         } else {
@@ -978,16 +1189,26 @@ fn handle_curl(
             Some((hp, p)) => (hp, format!("/{p}")),
             None => (cleaned, "/".to_string()),
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
-            _ => (
-                host_port,
-                if raw_url.starts_with("https://") {
-                    443
-                } else {
-                    80
-                },
-            ),
+        let default_port = if raw_url.starts_with("https://") {
+            443
+        } else {
+            80
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((v6_host, after_bracket)) = rest.split_once(']') {
+                let p = after_bracket
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                (v6_host, p)
+            } else {
+                (host_port, default_port)
+            }
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
+                _ => (host_port, default_port),
+            }
         };
         let res = engine.http_request(node_id, host, port, &path)?;
         if res.success {

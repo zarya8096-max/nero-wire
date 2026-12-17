@@ -6,12 +6,15 @@ use wire_core::{InputLimits, WireError, WireResult};
 
 const PCAP_MAGIC_LE: u32 = 0xa1b2_c3d4;
 const PCAP_MAGIC_BE: u32 = 0xd4c3_b2a1;
+const PCAP_NSEC_MAGIC_LE: u32 = 0xa1b2_3c4d;
+const PCAP_NSEC_MAGIC_BE: u32 = 0x4d3c_b2a1;
 const LINKTYPE_ETHERNET: u32 = 1;
 
 const PCAPNG_SHB: u32 = 0x0a0d_0d0a;
 const PCAPNG_IDB: u32 = 0x0000_0001;
 const PCAPNG_EPB: u32 = 0x0000_0006;
 const PCAPNG_BYTE_ORDER_MAGIC: u32 = 0x1a2b_3c4d;
+const PCAPNG_BYTE_ORDER_MAGIC_SWAPPED: u32 = 0x4d3c_2b1a;
 
 /// Encodes captured packets into classic libpcap (`.pcap`) binary format.
 pub fn write_pcap(packets: &[ParsedPacket]) -> Vec<u8> {
@@ -54,9 +57,11 @@ pub fn read_pcap(bytes: &[u8], limits: &InputLimits) -> WireResult<Vec<ParsedPac
         ));
     }
     let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let big_endian = match magic {
-        PCAP_MAGIC_LE => false,
-        PCAP_MAGIC_BE => true,
+    let (big_endian, nanosec) = match magic {
+        PCAP_MAGIC_LE => (false, false),
+        PCAP_MAGIC_BE => (true, false),
+        PCAP_NSEC_MAGIC_LE => (false, true),
+        PCAP_NSEC_MAGIC_BE => (true, true),
         _ => {
             return Err(WireError::ParseError(format!(
                 "unrecognized PCAP magic 0x{magic:08x}"
@@ -76,8 +81,14 @@ pub fn read_pcap(bytes: &[u8], limits: &InputLimits) -> WireResult<Vec<ParsedPac
     let mut id = 1u64;
     let mut packets = Vec::new();
     while pos + 16 <= bytes.len() {
+        if packets.len() >= limits.max_capture_packets {
+            return Err(WireError::ResourceLimitExceeded(format!(
+                "PCAP packet count exceeds limit {}",
+                limits.max_capture_packets
+            )));
+        }
         let ts_sec = read_u32(&bytes[pos..pos + 4]) as u64;
-        let ts_usec = read_u32(&bytes[pos + 4..pos + 8]) as u64;
+        let ts_subsec = read_u32(&bytes[pos + 4..pos + 8]) as u64;
         let incl_len = read_u32(&bytes[pos + 8..pos + 12]) as usize;
         pos += 16;
         if incl_len > limits.max_packet_bytes {
@@ -91,6 +102,7 @@ pub fn read_pcap(bytes: &[u8], limits: &InputLimits) -> WireResult<Vec<ParsedPac
                 "truncated PCAP packet payload".into(),
             ));
         }
+        let ts_usec = if nanosec { ts_subsec / 1000 } else { ts_subsec };
         let ts_us = ts_sec.saturating_mul(1_000_000).saturating_add(ts_usec);
         let pkt = parse_ethernet_frame(
             id,
@@ -162,43 +174,58 @@ pub fn read_pcapng(bytes: &[u8], limits: &InputLimits) -> WireResult<Vec<ParsedP
             limits.max_pcap_bytes
         )));
     }
+    if bytes.len() < 28 {
+        return Err(WireError::ParseError(
+            "PCAPNG buffer shorter than 28-byte Section Header Block".into(),
+        ));
+    }
+    let shb_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if shb_type != PCAPNG_SHB {
+        return Err(WireError::ParseError(format!(
+            "invalid PCAPNG section header type 0x{shb_type:08x}"
+        )));
+    }
+    let bom = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let big_endian = match bom {
+        PCAPNG_BYTE_ORDER_MAGIC => false,
+        PCAPNG_BYTE_ORDER_MAGIC_SWAPPED => true,
+        _ => {
+            return Err(WireError::ParseError(format!(
+                "unrecognized PCAPNG byte-order magic 0x{bom:08x}"
+            )))
+        }
+    };
+    let read_u32 = |s: &[u8]| -> u32 {
+        let a = [s[0], s[1], s[2], s[3]];
+        if big_endian {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        }
+    };
+
     let mut pos = 0usize;
     let mut id = 1u64;
     let mut packets = Vec::new();
 
     while pos + 12 <= bytes.len() {
-        let block_type =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let block_len = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
+        let block_type = read_u32(&bytes[pos..pos + 4]);
+        let block_len = read_u32(&bytes[pos + 4..pos + 8]) as usize;
         if block_len < 12 || pos + block_len > bytes.len() {
             return Err(WireError::ParseError(format!(
                 "invalid PCAPNG block length {block_len} at offset {pos}"
             )));
         }
         if block_type == PCAPNG_EPB && block_len >= 32 {
-            let ts_high = u32::from_le_bytes([
-                bytes[pos + 12],
-                bytes[pos + 13],
-                bytes[pos + 14],
-                bytes[pos + 15],
-            ]) as u64;
-            let ts_low = u32::from_le_bytes([
-                bytes[pos + 16],
-                bytes[pos + 17],
-                bytes[pos + 18],
-                bytes[pos + 19],
-            ]) as u64;
-            let cap_len = u32::from_le_bytes([
-                bytes[pos + 20],
-                bytes[pos + 21],
-                bytes[pos + 22],
-                bytes[pos + 23],
-            ]) as usize;
+            if packets.len() >= limits.max_capture_packets {
+                return Err(WireError::ResourceLimitExceeded(format!(
+                    "PCAPNG packet count exceeds limit {}",
+                    limits.max_capture_packets
+                )));
+            }
+            let ts_high = read_u32(&bytes[pos + 12..pos + 16]) as u64;
+            let ts_low = read_u32(&bytes[pos + 16..pos + 20]) as u64;
+            let cap_len = read_u32(&bytes[pos + 20..pos + 24]) as usize;
             if cap_len > limits.max_packet_bytes || 28 + cap_len > block_len - 4 {
                 return Err(WireError::ParseError(
                     "invalid PCAPNG EPB capture length".into(),
@@ -299,5 +326,54 @@ mod tests {
 
         let csv = export_csv(&back_ng);
         assert!(csv.contains("10.0.1.2"));
+    }
+
+    #[test]
+    fn parses_nanosecond_pcap_and_big_endian_pcapng_and_enforces_quota() {
+        let raw = PacketBuilder::build_tcp(
+            MacAddress::deterministic("c", "eth0"),
+            MacAddress::deterministic("s", "eth0"),
+            None,
+            "10.0.1.2".parse().unwrap(),
+            "10.0.2.2".parse().unwrap(),
+            64,
+            41000,
+            443,
+            1,
+            0,
+            TcpFlags {
+                syn: true,
+                ..Default::default()
+            },
+            b"",
+        );
+        let pkt = parse_ethernet_frame(1, 2_000_789, "r", "eth0", PacketDirection::Forwarded, &raw);
+        // Build a nanosecond little-endian PCAP manually
+        let mut nano_pcap = Vec::new();
+        nano_pcap.extend_from_slice(&0xa1b2_3c4d_u32.to_le_bytes());
+        nano_pcap.extend_from_slice(&2_u16.to_le_bytes());
+        nano_pcap.extend_from_slice(&4_u16.to_le_bytes());
+        nano_pcap.extend_from_slice(&0_i32.to_le_bytes());
+        nano_pcap.extend_from_slice(&0_u32.to_le_bytes());
+        nano_pcap.extend_from_slice(&65535_u32.to_le_bytes());
+        nano_pcap.extend_from_slice(&1_u32.to_le_bytes());
+        // Record: ts_sec = 2, ts_nsec = 789_000 (0.000789s -> 2_000_789 us)
+        nano_pcap.extend_from_slice(&2_u32.to_le_bytes());
+        nano_pcap.extend_from_slice(&789_000_u32.to_le_bytes());
+        nano_pcap.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        nano_pcap.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        nano_pcap.extend_from_slice(&raw);
+
+        let decoded_nano = read_pcap(&nano_pcap, &InputLimits::default()).unwrap();
+        assert_eq!(decoded_nano.len(), 1);
+        assert_eq!(decoded_nano[0].timestamp_us, 2_000_789);
+
+        // Enforce packet count limit
+        let two_pcap = write_pcap(&[pkt.clone(), pkt]);
+        let tight = InputLimits {
+            max_capture_packets: 1,
+            ..InputLimits::default()
+        };
+        assert!(read_pcap(&two_pcap, &tight).is_err());
     }
 }

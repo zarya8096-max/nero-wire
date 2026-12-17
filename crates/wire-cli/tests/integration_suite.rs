@@ -951,5 +951,755 @@ fn realistic_console_tools_tcp_dns_streams_pcap_import_and_plugins() {
     );
 }
 
+/// Comprehensive end-to-end regression suite covering all accuracy, simulation,
+/// routing, switching, NAT, DHCP, IPv6, Doctor, Benchmark, Chaos, VPN, and REST API fixes.
+#[test]
+fn accuracy_and_bugfix_regression_suite() {
+    let root = repo_root();
+
+    // 1. 03-multi-vlan: zero false STP blocked routed ports + ingress FDB learning + true L2 PVST loop test
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/03-multi-vlan.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        assert!(
+            sim.switch_state.blocked_ports.is_empty(),
+            "L3 routed interfaces must never be false-blocked by STP: {:?}",
+            sim.switch_state.blocked_ports
+        );
+        let ping = sim.ping("eng-host", "10.10.20.10", 2, 64).unwrap();
+        assert_eq!(ping.received, 2);
+
+        // Verify FDB learned eng-host MAC on access-sw ingress port (eth0), not egress
+        let fdb_map = sim
+            .switch_state
+            .fdb
+            .get("access-sw")
+            .expect("access-sw FDB");
+        assert!(
+            fdb_map.values().any(|e| e.interface == "eth0"),
+            "expected access-sw FDB to learn eng-host on ingress eth0: {:?}",
+            fdb_map
+        );
+
+        // Build an actual redundant 2-switch L2 ring carrying VLAN 10 on 2 links + VLAN 20 on 1 link
+        let pvst_yaml = r#"
+version: "1"
+project:
+  name: pvst-loop
+nodes:
+  - id: h10
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.10.0.10/24
+  - id: h10b
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.10.0.11/24
+  - id: h20
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.20.0.10/24
+  - id: h20b
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.20.0.11/24
+  - id: sw1
+    type: switch
+    interfaces:
+      - name: eth0
+        switch_port: { mode: access, vlan: 10 }
+      - name: eth1
+        switch_port: { mode: trunk, allowed_vlans: [10, 20] }
+      - name: eth2
+        switch_port: { mode: trunk, allowed_vlans: [10] }
+      - name: eth3
+        switch_port: { mode: access, vlan: 20 }
+  - id: sw2
+    type: switch
+    interfaces:
+      - name: eth0
+        switch_port: { mode: access, vlan: 10 }
+      - name: eth1
+        switch_port: { mode: trunk, allowed_vlans: [10, 20] }
+      - name: eth2
+        switch_port: { mode: trunk, allowed_vlans: [10] }
+      - name: eth3
+        switch_port: { mode: access, vlan: 20 }
+links:
+  - id: la
+    source: h10:eth0
+    target: sw1:eth0
+  - id: lb
+    source: h10b:eth0
+    target: sw2:eth0
+  - id: lt1
+    source: sw1:eth1
+    target: sw2:eth1
+  - id: lt2
+    source: sw1:eth2
+    target: sw2:eth2
+  - id: lc
+    source: h20:eth0
+    target: sw2:eth3
+  - id: ld
+    source: h20b:eth0
+    target: sw1:eth3
+"#;
+        let (ptopo, _) = Topology::from_yaml_str(pvst_yaml).unwrap();
+        let mut psim = SimulationEngine::new(ptopo);
+        psim.start();
+        assert!(
+            !psim.switch_state.blocked_ports.is_empty(),
+            "redundant trunk loop must block redundant port under PVST"
+        );
+        let l2_ping = psim.ping("h10", "10.10.0.11", 2, 64).unwrap();
+        assert_eq!(l2_ping.received, 2);
+        let v20_ping = psim.ping("h20", "10.20.0.11", 2, 64).unwrap();
+        assert_eq!(
+            v20_ping.received, 2,
+            "VLAN 20 non-looping traffic must still succeed"
+        );
+    }
+
+    // 2. 01-home-network: ping -s 1600 triggers MtuExceeded cleanly
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/01-home-network.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let oversized = sim
+            .send_packet(PacketRequest {
+                source_node: "laptop".into(),
+                destination: "192.168.1.1".into(),
+                protocol: "icmp".into(),
+                dst_port: None,
+                src_port: None,
+                payload_bytes: 1600,
+                ttl: 64,
+                http_path: None,
+                dns_qname: None,
+            })
+            .unwrap();
+        assert!(!oversized.delivered);
+        assert_eq!(oversized.drop_reason, Some(DropReason::MtuExceeded));
+
+        let console_mtu =
+            execute_console_command(&mut sim, "laptop", "ping -c 2 -s 1600 192.168.1.1").unwrap();
+        assert_ne!(console_mtu.exit_code, 0);
+        assert!(
+            console_mtu.stdout.to_lowercase().contains("mtu")
+                || console_mtu.stderr.to_lowercase().contains("mtu"),
+            "expected MTU error message: out={}, err={}",
+            console_mtu.stdout,
+            console_mtu.stderr
+        );
+    }
+
+    // 3. 19-packet-loss-analysis: probe_rtts_ms matches surviving replies without 0.00ms ghost RTTs
+    {
+        let yaml =
+            std::fs::read_to_string(root.join("templates/19-packet-loss-analysis.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let res = sim.ping("probe-src", "probe-dst", 20, 64).unwrap();
+        assert_eq!(res.probe_rtts_ms.len(), 20);
+        assert_eq!(
+            res.probe_rtts_ms.iter().filter(|x| x.is_some()).count(),
+            res.received
+        );
+        assert!(res.probe_rtts_ms.iter().flatten().all(|&rtt| rtt > 0.0));
+        let cli_ping =
+            execute_console_command(&mut sim, "probe-src", "ping -c 15 10.190.3.10").unwrap();
+        assert!(
+            !cli_ping.stdout.contains("time=0.00 ms"),
+            "surviving ping replies must never print ghost 0.00 ms RTTs: {}",
+            cli_ping.stdout
+        );
+    }
+
+    // 4. NAT PortForward (DNAT + un-DNAT) & Masquerade (SNAT + un-SNAT) full round-trip
+    {
+        let nat_yaml = r#"
+version: "1"
+project:
+  name: nat-roundtrip
+nodes:
+  - id: wan-client
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 203.0.113.10/24
+  - id: nat-gw
+    type: router
+    interfaces:
+      - name: eth0
+        address: 203.0.113.1/24
+      - name: eth1
+        address: 10.20.0.1/24
+    nat_rules:
+      - id: pf-web
+        kind: port_forward
+        match_dst_port: 8080
+        target_ip: 10.20.0.50
+        target_port: 80
+      - id: masq-wan
+        kind: masquerade
+        out_interface: eth0
+  - id: lan-srv
+    type: web_server
+    interfaces:
+      - name: eth0
+        address: 10.20.0.50/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "Behind NAT OK"
+links:
+  - id: l-wan
+    source: wan-client:eth0
+    target: nat-gw:eth0
+    bandwidth: 100mbps
+    latency: 5ms
+  - id: l-lan
+    source: nat-gw:eth1
+    target: lan-srv:eth0
+    bandwidth: 1gbps
+    latency: 1ms
+routes:
+  - node: wan-client
+    destination: 0.0.0.0/0
+    gateway: 203.0.113.1
+  - node: lan-srv
+    destination: 0.0.0.0/0
+    gateway: 10.20.0.1
+"#;
+        let (ntopo, _) = Topology::from_yaml_str(nat_yaml).unwrap();
+        let mut nsim = SimulationEngine::new(ntopo);
+        nsim.start();
+        let fwd_http = nsim
+            .http_request("wan-client", "203.0.113.1", 8080, "/")
+            .unwrap();
+        assert!(
+            fwd_http.success && fwd_http.status_code == Some(200),
+            "PortForward HTTP to WAN IP:8080 must succeed: {:?}",
+            fwd_http
+        );
+        // Masquerade outbound: lan-srv -> wan-client translates src_ip to 203.0.113.1
+        let out_tr = nsim
+            .send_packet(PacketRequest {
+                source_node: "lan-srv".into(),
+                destination: "203.0.113.10".into(),
+                protocol: "tcp".into(),
+                dst_port: Some(443),
+                src_port: Some(50123),
+                payload_bytes: 64,
+                ttl: 64,
+                http_path: None,
+                dns_qname: None,
+            })
+            .unwrap();
+        assert!(out_tr.delivered);
+        assert_eq!(out_tr.destination_ip, Some("203.0.113.10".parse().unwrap()));
+        assert!(
+            nsim.capture
+                .all_packets()
+                .iter()
+                .any(|p| p.node_id == "wan-client"
+                    && p.src_ip == Some("203.0.113.1".parse().unwrap()))
+        );
+    }
+
+    // 5. 06-load-balancer: round-robin distribution & failover when backend disabled
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/06-load-balancer.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            let r = sim.http_request("client", "10.50.1.1", 80, "/").unwrap();
+            assert!(r.success);
+            if let Some(b) = r.backend_node {
+                seen.insert(b);
+            }
+        }
+        assert!(
+            seen.len() >= 2,
+            "expected round-robin across >=2 backends, saw {:?}",
+            seen
+        );
+        sim.set_node_enabled("web-1", false).unwrap();
+        for _ in 0..4 {
+            let r = sim.http_request("client", "10.50.1.1", 80, "/").unwrap();
+            assert!(r.success, "LB failover failed when web-1 disabled");
+            assert_ne!(r.backend_node.as_deref(), Some("web-1"));
+        }
+    }
+
+    // 6. 08-dns-dhcp-lab: routed dhcp renew + real DHCP capture frames + fail when service stopped
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/08-dns-dhcp-lab.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let dhcp_ok = execute_console_command(&mut sim, "workstation", "dhcp renew").unwrap();
+        assert_eq!(
+            dhcp_ok.exit_code, 0,
+            "dhcp renew failed: stdout={}, stderr={}",
+            dhcp_ok.stdout, dhcp_ok.stderr
+        );
+        assert!(sim
+            .capture
+            .all_packets()
+            .iter()
+            .any(|p| p.protocol == wire_packet::Protocol::Dhcp));
+
+        // Stop DHCP service -> renew must fail
+        if let Some(srv) = sim.topology.node_mut("dhcp-srv") {
+            for s in &mut srv.services {
+                if let wire_topology::ServiceSpec::Dhcp { running, .. } = s {
+                    *running = false;
+                }
+            }
+        }
+        let dhcp_fail = execute_console_command(&mut sim, "workstation", "dhcp renew").unwrap();
+        assert_ne!(dhcp_fail.exit_code, 0);
+    }
+
+    // 7. 17-ipv6-dualstack: curl [fd00:2::10] + ip route add default via fd00:1::1 adds ::/0
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/17-ipv6-dualstack.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let v6_curl =
+            execute_console_command(&mut sim, "v6-client", "curl -i http://[fd00:2::10]/").unwrap();
+        assert_eq!(
+            v6_curl.exit_code, 0,
+            "IPv6 curl failed: stdout={}, stderr={}",
+            v6_curl.stdout, v6_curl.stderr
+        );
+        assert!(v6_curl.stdout.contains("200"));
+
+        let v6_route =
+            execute_console_command(&mut sim, "v6-client", "ip route add default via fd00:1::1")
+                .unwrap();
+        assert_eq!(v6_route.exit_code, 0);
+        assert!(
+            sim.topology
+                .node("v6-client")
+                .unwrap()
+                .routes
+                .iter()
+                .any(|r| r.destination.to_string() == "::/0"),
+            "IPv6 default route must insert ::/0 rather than 0.0.0.0/0"
+        );
+    }
+
+    // 8. 15-database-outage: nc -zv db-standby 5432 succeeds, then fails when service stopped
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/15-database-outage.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let nc_up = execute_console_command(&mut sim, "api-app", "nc -zv db-standby 5432").unwrap();
+        assert_eq!(
+            nc_up.exit_code, 0,
+            "nc db-standby 5432 failed: {}",
+            nc_up.stderr
+        );
+        assert!(nc_up.stdout.contains("succeeded"));
+
+        if let Some(db) = sim.topology.node_mut("db-standby") {
+            for s in &mut db.services {
+                if let wire_topology::ServiceSpec::Database { running, .. } = s {
+                    *running = false;
+                }
+            }
+        }
+        let nc_down =
+            execute_console_command(&mut sim, "api-app", "nc -zv db-standby 5432").unwrap();
+        assert_ne!(nc_down.exit_code, 0);
+        assert!(nc_down.stderr.contains("Connection refused"));
+    }
+
+    // 9. Network Doctor: stateful firewall reverse-path probe + audit_lab static RoutingLoop & MissingGateway
+    {
+        let fw_yaml =
+            std::fs::read_to_string(root.join("templates/07-firewall-segmentation.yaml")).unwrap();
+        let (ftopo, _) = Topology::from_yaml_str(&fw_yaml).unwrap();
+        let mut fsim = SimulationEngine::new(ftopo);
+        fsim.start();
+        let fw_diag_ok = NetworkDoctor::diagnose_connectivity(
+            &mut fsim,
+            "untrusted-pc",
+            "app-server",
+            "tcp",
+            Some(80),
+        )
+        .unwrap();
+        assert!(
+            fw_diag_ok.reachable,
+            "07-firewall-segmentation HTTP:80 path should be reachable: {:?}",
+            fw_diag_ok
+        );
+        let fw_diag_blocked = NetworkDoctor::diagnose_connectivity(
+            &mut fsim,
+            "untrusted-pc",
+            "app-server",
+            "tcp",
+            Some(5432),
+        )
+        .unwrap();
+        assert!(!fw_diag_blocked.reachable);
+        assert!(fw_diag_blocked
+            .findings
+            .iter()
+            .any(|f| f.blocking_rule_id.as_deref() == Some("deny-postgres")));
+        // Verify audit_lab catches explicit RoutingLoop
+        let loop_yaml = r#"
+version: "1"
+project:
+  name: routing-loop-audit
+nodes:
+  - id: r1
+    type: router
+    interfaces:
+      - name: eth0
+        address: 10.1.0.1/24
+  - id: r2
+    type: router
+    interfaces:
+      - name: eth0
+        address: 10.1.0.2/24
+  - id: h1
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.2.0.10/24
+links:
+  - id: l12
+    source: r1:eth0
+    target: r2:eth0
+routes:
+  - node: r1
+    destination: 10.99.0.0/24
+    gateway: 10.1.0.2
+  - node: r2
+    destination: 10.99.0.0/24
+    gateway: 10.1.0.1
+"#;
+        let (ltopo, _) = Topology::from_yaml_str(loop_yaml).unwrap();
+        let mut lsim = SimulationEngine::new(ltopo);
+        let audit = NetworkDoctor::audit_lab(&mut lsim);
+        assert!(audit
+            .findings
+            .iter()
+            .any(|f| f.kind == wire_analysis::DiagnosticKind::RoutingLoop));
+        assert!(audit
+            .findings
+            .iter()
+            .any(|f| f.kind == wire_analysis::DiagnosticKind::MissingGateway));
+    }
+
+    // 10. Benchmark: asymmetric bandwidth & TCP fallback RTT/loss when ICMP blocked
+    {
+        let icmp_denied_yaml = r#"
+version: "1"
+project:
+  name: bench-tcp-fallback
+nodes:
+  - id: cli
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.30.1.10/24
+  - id: fw
+    type: firewall
+    interfaces:
+      - name: eth0
+        address: 10.30.1.1/24
+      - name: eth1
+        address: 10.30.2.1/24
+    firewall_rules:
+      - id: drop-icmp
+        chain: forward
+        action: deny
+        protocol: icmp
+        priority: 5
+      - id: allow-tcp
+        chain: forward
+        action: allow
+        protocol: tcp
+        stateful: true
+        priority: 10
+  - id: srv
+    type: web_server
+    interfaces:
+      - name: eth0
+        address: 10.30.2.10/24
+    services:
+      - kind: http
+        port: 80
+        status_code: 200
+        body: "ok"
+links:
+  - id: la
+    source: cli:eth0
+    target: fw:eth0
+    bandwidth: 100mbps
+    latency: 5ms
+    asymmetric:
+      reverse_bandwidth: 20mbps
+      reverse_latency: 10ms
+  - id: lb
+    source: fw:eth1
+    target: srv:eth0
+    bandwidth: 1gbps
+    latency: 2ms
+routes:
+  - node: cli
+    destination: 0.0.0.0/0
+    gateway: 10.30.1.1
+  - node: srv
+    destination: 0.0.0.0/0
+    gateway: 10.30.2.1
+"#;
+        let (btopo, _) = Topology::from_yaml_str(icmp_denied_yaml).unwrap();
+        let mut bsim = SimulationEngine::new(btopo);
+        bsim.start();
+        let report = run_benchmark(
+            &mut bsim,
+            &BenchmarkConfig {
+                source_node: "cli".into(),
+                target: "10.30.2.10".into(),
+                iterations: 10,
+                payload_bytes: 512,
+                http_port: Some(80),
+                dns_qname: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            report.rtt_ms.mean > 0.0 && report.packet_loss_percent < 100.0,
+            "TCP fallback must yield real RTT when ICMP is blocked: {:?}",
+            report
+        );
+        // Stateful Doctor reverse check passes with matching ephemeral ports
+        let diag =
+            NetworkDoctor::diagnose_connectivity(&mut bsim, "cli", "10.30.2.10", "tcp", Some(80))
+                .unwrap();
+        assert!(
+            diag.reachable,
+            "stateful firewall TCP reverse probe should succeed: {:?}",
+            diag
+        );
+    }
+
+    // 11. Chaos: StopService auto-inferred protocol/port + baseline restore
+    {
+        let lb_yaml =
+            std::fs::read_to_string(root.join("templates/06-load-balancer.yaml")).unwrap();
+        let (ltopo, _) = Topology::from_yaml_str(&lb_yaml).unwrap();
+        let mut lsim = SimulationEngine::new(ltopo);
+        lsim.start();
+        let chaos_yaml = r#"
+scenario:
+  name: stop-http-service
+  duration: 15s
+  probe_source: client
+  probe_target: web-1
+  probe_interval: 5s
+  events:
+    - at: 5s
+      action: stop_service
+      node: web-1
+      service: http
+    - at: 10s
+      action: start_service
+      node: web-1
+      service: http
+"#;
+        let scenario = ChaosRunner::parse_yaml(chaos_yaml).unwrap();
+        let report = ChaosRunner::run(&mut lsim, &scenario, None).unwrap();
+        assert!(
+            report.failed_requests >= 1,
+            "StopService chaos scenario must register failed auto-inferred HTTP probe while stopped"
+        );
+        // Verify web-1 service was restored to running after scenario completes
+        let w1_running = lsim
+            .topology
+            .node("web-1")
+            .unwrap()
+            .services
+            .iter()
+            .any(|s| matches!(s, wire_topology::ServiceSpec::Http { running: true, .. }));
+        assert!(
+            w1_running,
+            "Chaos baseline restore must leave web-1 HTTP running"
+        );
+    }
+
+    // 12. VPN/Proxy evaluator: 2-leg client -> gateway -> target + compare_vpn_configs isolation
+    {
+        let yaml = std::fs::read_to_string(root.join("templates/09-wireguard-vpn.yaml")).unwrap();
+        let (topo, _) = Topology::from_yaml_str(&yaml).unwrap();
+        let mut sim = SimulationEngine::new(topo);
+        sim.start();
+        let cmp = wire_runtime::compare_vpn_configs(
+            &mut sim,
+            &[
+                wire_runtime::VpnProxyEvalConfig {
+                    label: "wg-main".into(),
+                    protocol_id: "wireguard".into(),
+                    client_node: "remote-client".into(),
+                    gateway_node: "wg-gateway".into(),
+                    target_node: "private-server".into(),
+                    probe_count: 8,
+                    payload_bytes: 1200,
+                    dns_test_hostname: None,
+                    redacted_config_summary: Some("PrivateKey = secret_key_abc".into()),
+                },
+                wire_runtime::VpnProxyEvalConfig {
+                    label: "wg-alt".into(),
+                    protocol_id: "wireguard".into(),
+                    client_node: "remote-client".into(),
+                    gateway_node: "wg-gateway".into(),
+                    target_node: "private-server".into(),
+                    probe_count: 8,
+                    payload_bytes: 1200,
+                    dns_test_hostname: None,
+                    redacted_config_summary: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(cmp.results.len(), 2);
+        assert!(cmp.results[0].tunnel_established);
+        assert!(cmp.results[0].effective_mtu < 1500);
+        assert!(cmp.results[0]
+            .redacted_config_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("[REDACTED]"));
+    }
+
+    // 13. REST API: DELETE global node route + cross-lab snapshot restore rejection
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wire_api::ApiConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            auth_token: None,
+            data_dir: dir.path().to_path_buf(),
+            web_dir: None,
+            templates_dir: Some(root.join("templates")),
+            rate_limit_per_min: 1200,
+        };
+        let state = wire_api::AppState::new(&cfg);
+        let (addr, shutdown_tx) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let cfg_c = cfg.clone();
+            let st_c = state.clone();
+            tokio::spawn(async move {
+                let _ = wire_api::serve_on_listener(listener, cfg_c, st_c, rx).await;
+            });
+            (a, tx)
+        });
+
+        let http_call = |method: &str, path: &str, body: &str| -> (u16, String) {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let status_line = raw.lines().next().unwrap_or("");
+            let code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let resp_body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            (code, resp_body)
+        };
+
+        let (c1, lab_a_json) = http_call("POST", "/api/v1/templates/01-home-network/launch", "{}");
+        assert!(c1 == 200 || c1 == 201);
+        let lab_a = serde_json::from_str::<serde_json::Value>(&lab_a_json).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Create lab_b & take snapshot from lab_b
+        let (c2, lab_b_json) = http_call(
+            "POST",
+            "/api/v1/labs",
+            r#"{"name":"lab-b","mode":"simulation","seed":7}"#,
+        );
+        assert!(c2 == 200 || c2 == 201);
+        let lab_b = serde_json::from_str::<serde_json::Value>(&lab_b_json).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (cs, snap_json) = http_call(
+            "POST",
+            &format!("/api/v1/labs/{lab_b}/snapshots"),
+            r#"{"label":"b-snap","kind":"configuration"}"#,
+        );
+        assert!(cs == 200 || cs == 201);
+        let snap_b = serde_json::from_str::<serde_json::Value>(&snap_json).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Cross-lab restore on lab_a MUST be rejected!
+        let (cr, _) = http_call(
+            "POST",
+            &format!("/api/v1/labs/{lab_a}/snapshots/{snap_b}/restore"),
+            "{}",
+        );
+        assert!(
+            cr >= 400,
+            "cross-lab snapshot restore must fail with 4xx, got {cr}"
+        );
+
+        // Global route deletion on 01-home-network laptop default route
+        let (cd, _) = http_call(
+            "DELETE",
+            &format!("/api/v1/labs/{lab_a}/nodes/laptop/routes/0"),
+            "",
+        );
+        assert_eq!(cd, 200, "DELETE global route on node should return 200");
+        let (_, after_get) = http_call("GET", &format!("/api/v1/labs/{lab_a}"), "");
+        let after_v: serde_json::Value = serde_json::from_str(&after_get).unwrap();
+        let laptop_global_routes = after_v["topology"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["node"].as_str() == Some("laptop"))
+            .count();
+        assert_eq!(
+            laptop_global_routes, 0,
+            "global route for laptop should be deleted"
+        );
+
+        let _ = shutdown_tx.send(());
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_loss(_: PacketLoss) {}

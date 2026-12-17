@@ -32,7 +32,7 @@ use wire_simulator::{execute_console_command, PacketRequest};
 use wire_storage::SnapshotKind;
 use wire_topology::{
     CanvasPos, FirewallRule, Interface, Link, LinkEndpoint, Node, NodeType, PolicyAnalyzer,
-    RouteEntry, ServiceSpec, Topology, TopologyValidator,
+    PortSpec, RouteEntry, ServiceSpec, Topology, TopologyValidator,
 };
 
 /// Unified JSON error response.
@@ -217,7 +217,8 @@ async fn auth_and_rate_limit(
             let expected_hdr = format!("Bearer {expected}");
             let ok = auth_hdr == expected_hdr
                 || x_api_key == expected.as_str()
-                || (path.ends_with("/ws") && query_token == Some(expected.as_str()));
+                || ((path.ends_with("/ws") || path.ends_with("/events/stream"))
+                    && query_token == Some(expected.as_str()));
             if !ok {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -478,6 +479,9 @@ async fn put_topology(
     let mut mgr = state.manager.lock().unwrap();
     let inst = mgr.get_mut(&id)?;
     inst.engine.topology = topo;
+    inst.engine
+        .switch_state
+        .detect_and_block_loops(&inst.engine.topology);
     let validation = TopologyValidator::validate(&inst.engine.topology);
     let info = inst.info();
     drop(mgr);
@@ -502,6 +506,9 @@ async fn put_topology_yaml(
     let mut mgr = state.manager.lock().unwrap();
     let inst = mgr.get_mut(&id)?;
     inst.engine.topology = topo;
+    inst.engine
+        .switch_state
+        .detect_and_block_loops(&inst.engine.topology);
     let validation = TopologyValidator::validate(&inst.engine.topology);
     let info = inst.info();
     drop(mgr);
@@ -747,6 +754,9 @@ async fn patch_node(
         node.services = svcs;
     }
     inst.engine.topology.normalize();
+    inst.engine
+        .switch_state
+        .detect_and_block_loops(&inst.engine.topology);
     let updated = inst.engine.topology.node(&node_id).cloned().unwrap();
     state.emit(
         &id,
@@ -772,6 +782,9 @@ async fn delete_node(
         .links
         .retain(|l| l.source.node != node_id && l.target.node != node_id);
     inst.engine.topology.routes.retain(|r| r.node != node_id);
+    inst.engine
+        .switch_state
+        .detect_and_block_loops(&inst.engine.topology);
     state.emit(
         &id,
         "node_removed",
@@ -792,9 +805,16 @@ async fn exec_node_command(
     Path((id, node_id)): Path<(String, String)>,
     Json(req): Json<ExecReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let mut mgr = state.manager.lock().unwrap();
-    let inst = mgr.get_mut(&id)?;
-    let res = execute_console_command(&mut inst.engine, &node_id, &req.command)?;
+    let res = {
+        let mut mgr = state.manager.lock().unwrap();
+        let inst = mgr.get_mut(&id)?;
+        execute_console_command(&mut inst.engine, &node_id, &req.command)?
+    };
+    state.emit(
+        &id,
+        "node_exec",
+        serde_json::json!({ "node_id": node_id, "exit_code": res.exit_code }),
+    );
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
@@ -826,15 +846,35 @@ async fn delete_route(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut mgr = state.manager.lock().unwrap();
     let inst = mgr.get_mut(&id)?;
-    let node = inst
-        .engine
-        .topology
-        .node_mut(&node_id)
-        .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
-    if route_idx >= node.routes.len() {
-        return Err(WireError::NotFound(format!("route index {route_idx} out of range")).into());
+    let node_route_len = {
+        let node = inst
+            .engine
+            .topology
+            .node(&node_id)
+            .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
+        node.routes.len()
+    };
+    if route_idx < node_route_len {
+        inst.engine
+            .topology
+            .node_mut(&node_id)
+            .unwrap()
+            .routes
+            .remove(route_idx);
+    } else {
+        let g_target_idx = route_idx - node_route_len;
+        let matching_pos = inst
+            .engine
+            .topology
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.node == node_id)
+            .nth(g_target_idx)
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| WireError::NotFound(format!("route index {route_idx} out of range")))?;
+        inst.engine.topology.routes.remove(matching_pos);
     }
-    node.routes.remove(route_idx);
     drop(mgr);
     state.emit(
         &id,
@@ -849,6 +889,17 @@ async fn add_firewall_rule(
     Path((id, node_id)): Path<(String, String)>,
     Json(rule): Json<FirewallRule>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    for (label, spec) in [("src_port", rule.src_port), ("dst_port", rule.dst_port)] {
+        if let Some(PortSpec::Range { start, end }) = spec {
+            if start > end {
+                return Err(WireError::InvalidInput(format!(
+                    "firewall rule '{}' has inverted {label} range {start}..={end}",
+                    rule.id
+                ))
+                .into());
+            }
+        }
+    }
     let mut mgr = state.manager.lock().unwrap();
     let inst = mgr.get_mut(&id)?;
     let node = inst
@@ -856,6 +907,13 @@ async fn add_firewall_rule(
         .topology
         .node_mut(&node_id)
         .ok_or_else(|| WireError::NotFound(format!("node '{node_id}' not found")))?;
+    if node.firewall_rules.iter().any(|r| r.id == rule.id) {
+        return Err(WireError::Conflict(format!(
+            "firewall rule '{}' already exists on node '{node_id}'",
+            rule.id
+        ))
+        .into());
+    }
     node.firewall_rules.push(rule.clone());
     drop(mgr);
     state.emit(
@@ -927,10 +985,43 @@ async fn add_link(
     Json(req): Json<AddLinkRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     wire_core::validate_safe_identifier(&req.id, "link.id")?;
+    if req.source == req.target {
+        return Err(WireError::InvalidInput(format!(
+            "link '{}' cannot connect endpoint '{}' to itself",
+            req.id, req.source
+        ))
+        .into());
+    }
     let mut mgr = state.manager.lock().unwrap();
     let inst = mgr.get_mut(&id)?;
     if inst.engine.topology.link(&req.id).is_some() {
         return Err(WireError::Conflict(format!("link '{}' already exists", req.id)).into());
+    }
+    for (label, ep) in [("source", &req.source), ("target", &req.target)] {
+        let node =
+            inst.engine.topology.node(&ep.node).ok_or_else(|| {
+                WireError::NotFound(format!("{label} node '{}' not found", ep.node))
+            })?;
+        if node.interface(&ep.interface).is_none() {
+            return Err(WireError::NotFound(format!(
+                "{label} interface '{}' not found on node '{}'",
+                ep.interface, ep.node
+            ))
+            .into());
+        }
+        if let Some(existing) = inst
+            .engine
+            .topology
+            .links
+            .iter()
+            .find(|l| l.source == *ep || l.target == *ep)
+        {
+            return Err(WireError::Conflict(format!(
+                "endpoint '{ep}' is already connected to link '{}'",
+                existing.id
+            ))
+            .into());
+        }
     }
     let mut link = Link::new(&req.id, req.source, req.target);
     if let Some(b) = req.bandwidth {
@@ -1014,6 +1105,9 @@ async fn delete_link(
     if inst.engine.topology.links.len() == prev {
         return Err(WireError::NotFound(format!("link '{link_id}' not found")).into());
     }
+    inst.engine
+        .switch_state
+        .detect_and_block_loops(&inst.engine.topology);
     state.emit(
         &id,
         "link_removed",
@@ -1615,7 +1709,7 @@ async fn restore_snapshot(
         .snapshots
         .lock()
         .unwrap()
-        .restore_into(&snap_id, &mut inst.engine)?;
+        .restore_for_lab(&id, &snap_id, &mut inst.engine)?;
     state.emit(
         &id,
         "snapshot_restored",

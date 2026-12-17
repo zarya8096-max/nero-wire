@@ -7,7 +7,8 @@
 //! - `!(protocol == ARP) && tcp.flags contains SYN`
 
 use crate::protocol::ParsedPacket;
-use wire_core::{InputLimits, WireError, WireResult};
+use std::net::IpAddr;
+use wire_core::{CidrAddr, InputLimits, WireError, WireResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -360,30 +361,43 @@ fn cmp_str(lhs: &str, op: CompareOp, rhs: &str) -> bool {
     }
 }
 
+fn cmp_ip(ip: IpAddr, op: CompareOp, rhs: &str) -> bool {
+    if let Ok(net) = rhs.parse::<CidrAddr>() {
+        return match op {
+            CompareOp::Eq => net.contains(ip),
+            CompareOp::Neq => !net.contains(ip),
+            _ => cmp_str(&ip.to_string(), op, rhs),
+        };
+    }
+    cmp_str(&ip.to_string(), op, rhs)
+}
+
 fn eval_compare(field: &str, op: CompareOp, rhs: &str, pkt: &ParsedPacket) -> bool {
     match field {
-        "ip.src" => pkt
-            .src_ip
-            .map(|ip| cmp_str(&ip.to_string(), op, rhs))
-            .unwrap_or(false),
-        "ip.dst" => pkt
-            .dst_ip
-            .map(|ip| cmp_str(&ip.to_string(), op, rhs))
-            .unwrap_or(false),
+        "ip.src" => pkt.src_ip.map(|ip| cmp_ip(ip, op, rhs)).unwrap_or(false),
+        "ip.dst" => pkt.dst_ip.map(|ip| cmp_ip(ip, op, rhs)).unwrap_or(false),
         "ip.addr" => {
-            let m_src = pkt
-                .src_ip
-                .map(|ip| cmp_str(&ip.to_string(), op, rhs))
-                .unwrap_or(false);
-            let m_dst = pkt
-                .dst_ip
-                .map(|ip| cmp_str(&ip.to_string(), op, rhs))
-                .unwrap_or(false);
+            let m_src = pkt.src_ip.map(|ip| cmp_ip(ip, op, rhs)).unwrap_or(false);
+            let m_dst = pkt.dst_ip.map(|ip| cmp_ip(ip, op, rhs)).unwrap_or(false);
             if op == CompareOp::Neq {
                 m_src && m_dst
             } else {
                 m_src || m_dst
             }
+        }
+        "udp.srcport" => {
+            pkt.tcp_flags.is_none()
+                && pkt
+                    .src_port
+                    .map(|p| cmp_num(p as i64, op, rhs))
+                    .unwrap_or(false)
+        }
+        "udp.dstport" => {
+            pkt.tcp_flags.is_none()
+                && pkt
+                    .dst_port
+                    .map(|p| cmp_num(p as i64, op, rhs))
+                    .unwrap_or(false)
         }
         "tcp.srcport" => {
             pkt.tcp_flags.is_some()
@@ -459,6 +473,16 @@ fn eval_compare(field: &str, op: CompareOp, rhs: &str, pkt: &ParsedPacket) -> bo
             .unwrap_or(false),
         "node" => cmp_str(&pkt.node_id, op, rhs),
         "interface" => cmp_str(&pkt.interface, op, rhs),
+        "direction" => cmp_str(&format!("{:?}", pkt.direction), op, rhs),
+        "flow" | "flow_id" => cmp_str(&pkt.flow_id, op, rhs),
+        "summary" => cmp_str(&pkt.summary, op, rhs),
+        "layer" => {
+            if op == CompareOp::Neq {
+                pkt.layers.iter().all(|l| cmp_str(&l.name, op, rhs))
+            } else {
+                pkt.layers.iter().any(|l| cmp_str(&l.name, op, rhs))
+            }
+        }
         "tcp.flags" => pkt
             .tcp_flags
             .map(|f| cmp_str(&f.labels(), op, rhs))
@@ -468,10 +492,22 @@ fn eval_compare(field: &str, op: CompareOp, rhs: &str, pkt: &ParsedPacket) -> bo
             .as_ref()
             .map(|d| cmp_str(&d.qname, op, rhs))
             .unwrap_or(false),
+        "dns.rcode" => pkt
+            .dns
+            .as_ref()
+            .map(|d| cmp_num(d.rcode as i64, op, rhs))
+            .unwrap_or(false),
         "http.method" => pkt
             .http
             .as_ref()
             .map(|h| cmp_str(&h.method_or_status, op, rhs))
+            .unwrap_or(false),
+        "http.status" => pkt
+            .http
+            .as_ref()
+            .filter(|h| !h.is_request)
+            .and_then(|h| h.method_or_status.parse::<i64>().ok())
+            .map(|code| cmp_num(code, op, rhs))
             .unwrap_or(false),
         "tls.sni" => pkt
             .tls
@@ -530,5 +566,63 @@ mod tests {
     fn rejects_deeply_nested_adversarial_filter() {
         let evil = format!("{}ip.src == 10.0.0.1{}", "(".repeat(80), ")".repeat(80));
         assert!(FilterExpr::parse(&evil).is_err());
+    }
+
+    #[test]
+    fn supports_cidr_udp_dns_http_and_metadata_fields() {
+        let http_raw = PacketBuilder::build_tcp(
+            MacAddress::deterministic("a", "eth0"),
+            MacAddress::deterministic("b", "eth0"),
+            None,
+            "10.0.1.10".parse().unwrap(),
+            "10.0.2.20".parse().unwrap(),
+            64,
+            51234,
+            80,
+            1,
+            1,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let hpkt = parse_ethernet_frame(1, 0, "fw", "eth0", PacketDirection::Forwarded, &http_raw);
+        assert!(
+            FilterExpr::parse("ip.src == 10.0.1.0/24 && ip.addr == 10.0.2.0/24")
+                .unwrap()
+                .matches(&hpkt)
+        );
+        assert!(
+            FilterExpr::parse("http.status == 200 && direction == forwarded")
+                .unwrap()
+                .matches(&hpkt)
+        );
+        assert!(FilterExpr::parse("layer == TCP && summary contains 200")
+            .unwrap()
+            .matches(&hpkt));
+        let flow_q = format!("flow_id == {}", hpkt.flow_id);
+        assert!(FilterExpr::parse(&flow_q).unwrap().matches(&hpkt));
+
+        let dns_payload =
+            PacketBuilder::build_dns_payload_with_rcode(0x5555, true, "api.local", 0, 3);
+        let dns_raw = PacketBuilder::build_udp(
+            MacAddress::deterministic("b", "eth0"),
+            MacAddress::deterministic("a", "eth0"),
+            None,
+            "10.0.2.53".parse().unwrap(),
+            "10.0.1.10".parse().unwrap(),
+            64,
+            53,
+            49111,
+            &dns_payload,
+        );
+        let dpkt = parse_ethernet_frame(2, 100, "dns", "eth0", PacketDirection::Outbound, &dns_raw);
+        assert!(
+            FilterExpr::parse("udp.srcport == 53 && udp.dstport == 49111 && dns.rcode == 3")
+                .unwrap()
+                .matches(&dpkt)
+        );
     }
 }

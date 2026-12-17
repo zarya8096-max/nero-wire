@@ -6,7 +6,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use wire_simulator::{DropReason, PacketRequest, PacketTraceResult, SimulationEngine};
+use std::collections::{BTreeSet, HashSet};
+use wire_simulator::{
+    DropReason, PacketRequest, PacketTraceResult, RoutingEngine, SimulationEngine,
+};
 use wire_topology::{PathCandidate, PolicyAnalyzer, ServiceSpec, TopologyGraph, TopologyValidator};
 
 /// Distinguishes proven root causes from likely contributing factors.
@@ -145,7 +148,22 @@ impl NetworkDoctor {
             });
         }
 
-        // 3. Disabled nodes, disabled interfaces, down links, and stopped services
+        // 3. Disabled nodes, disabled interfaces, down links, stopped services, missing gateway, & static routing loops
+        let distinct_subnets: BTreeSet<String> = topo
+            .nodes
+            .iter()
+            .flat_map(|n| n.interfaces.iter())
+            .filter_map(|i| {
+                i.address
+                    .map(|c| format!("{}/{}", c.network(), c.prefix_len()))
+                    .or_else(|| {
+                        i.ipv6_address
+                            .map(|c| format!("{}/{}", c.network(), c.prefix_len()))
+                    })
+            })
+            .collect();
+        let has_l3_router = topo.nodes.iter().any(|n| n.node_type.forwards_l3());
+
         for n in &topo.nodes {
             if !n.enabled {
                 findings.push(DiagnosticFinding {
@@ -211,10 +229,10 @@ impl NetworkDoctor {
                     });
                 }
             }
-            // Check missing default gateway on multi-subnet topologies
+            // Check missing default gateway only in multi-subnet / L3-routed topologies
             if !n.node_type.is_l2_switch()
                 && !n.node_type.forwards_l3()
-                && topo.nodes.len() > 2
+                && (distinct_subnets.len() > 1 || has_l3_router)
                 && topo.effective_routes_for(&n.id).is_empty()
                 && !n.interfaces.is_empty()
             {
@@ -223,19 +241,62 @@ impl NetworkDoctor {
                     certainty: Certainty::Probable,
                     summary: format!("Host '{}' has no default route / gateway configured", n.id),
                     evidence: vec![format!(
-                        "effective_routes_for('{}') is empty in a {}-node topology",
-                        n.id,
-                        topo.nodes.len()
+                        "effective_routes_for('{}') is empty in a multi-subnet/routed topology",
+                        n.id
                     )],
                     analysis_path: vec!["routing_table_audit".into()],
                     affected_nodes: vec![n.id.clone()],
                     affected_links: vec![],
                     blocking_rule_id: None,
                     remediation: format!(
-                        "Add a default route (0.0.0.0/0) on '{}' pointing to its local router interface.",
+                        "Add a default route (0.0.0.0/0 or ::/0) on '{}' pointing to its local router interface.",
                         n.id
                     ),
                 });
+            }
+
+            // Static routing loop check across L3 forwarding nodes
+            if n.enabled && n.node_type.forwards_l3() {
+                for r in topo.effective_routes_for(&n.id) {
+                    if r.destination.prefix_len() == 0 {
+                        continue;
+                    }
+                    let probe_ip = r.destination.network();
+                    if topo.find_ip_owner(probe_ip).is_some() {
+                        continue;
+                    }
+                    let mut cur = n.id.clone();
+                    let mut visited = HashSet::new();
+                    visited.insert(cur.clone());
+                    for _ in 0..16 {
+                        let Some(dec) =
+                            RoutingEngine::lookup(&topo, &engine.switch_state, &cur, probe_ip, 1)
+                        else {
+                            break;
+                        };
+                        if !visited.insert(dec.next_l3_node.clone()) {
+                            findings.push(DiagnosticFinding {
+                                kind: DiagnosticKind::RoutingLoop,
+                                certainty: Certainty::Definite,
+                                summary: format!(
+                                    "Static routing loop detected for prefix {} involving '{}' -> '{}'",
+                                    r.destination, cur, dec.next_l3_node
+                                ),
+                                evidence: vec![format!("loop_destination = {probe_ip}")],
+                                analysis_path: vec!["static_rib_loop_walk".into()],
+                                affected_nodes: visited.into_iter().collect(),
+                                affected_links: vec![dec.link_id],
+                                blocking_rule_id: None,
+                                remediation: format!(
+                                    "Fix static next-hop routes for {} between '{}' and '{}'.",
+                                    r.destination, cur, dec.next_l3_node
+                                ),
+                            });
+                            break;
+                        }
+                        cur = dec.next_l3_node;
+                    }
+                }
             }
         }
 
@@ -409,12 +470,28 @@ impl NetworkDoctor {
             }
         }
 
+        let proto_lc = protocol.to_ascii_lowercase();
+        let effective_dst_port = dst_port.or(match proto_lc.as_str() {
+            "http" => Some(80),
+            "https" | "tls" => Some(443),
+            "dns" => Some(53),
+            _ => None,
+        });
+        let fwd_src_port = if matches!(
+            proto_lc.as_str(),
+            "tcp" | "udp" | "http" | "https" | "tls" | "dns" | "quic"
+        ) {
+            Some(44000 + ((engine.clock.now_us % 10000) as u16))
+        } else {
+            None
+        };
+
         let forward_trace = engine.send_packet(PacketRequest {
             source_node: source_node.to_string(),
             destination: destination.to_string(),
             protocol: protocol.to_string(),
-            dst_port,
-            src_port: None,
+            dst_port: effective_dst_port,
+            src_port: fwd_src_port,
             payload_bytes: 64,
             ttl: 64,
             http_path: Some("/".into()),
@@ -502,9 +579,10 @@ impl NetworkDoctor {
             });
         }
 
-        // Check reverse return path & asymmetric routing if forward delivered
+        // Check reverse return path & asymmetric routing & target service availability if forward delivered
         let mut reverse_trace = None;
         let mut asymmetric_path = false;
+        let mut service_ok = true;
         if forward_trace.delivered {
             if let (Some(dst_node), Some(src_ip)) = (
                 forward_trace.destination_node.clone(),
@@ -515,8 +593,8 @@ impl NetworkDoctor {
                     source_node: dst_node.clone(),
                     destination: src_ip.to_string(),
                     protocol: protocol.to_string(),
-                    dst_port: None,
-                    src_port: dst_port,
+                    dst_port: fwd_src_port,
+                    src_port: effective_dst_port,
                     payload_bytes: 64,
                     ttl: 64,
                     http_path: None,
@@ -524,13 +602,42 @@ impl NetworkDoctor {
                 })?;
 
                 if !rev.delivered {
+                    let rev_drop_node = rev.drop_node.clone().unwrap_or_else(|| dst_node.clone());
+                    let (rkind, rrem) = match rev.drop_reason {
+                        Some(DropReason::FirewallBlocked) => (
+                            DiagnosticKind::FirewallBlocking,
+                            format!(
+                                "Allow return traffic or adjust firewall rule '{}' on '{rev_drop_node}'.",
+                                rev.blocking_firewall_rule.as_deref().unwrap_or("unknown")
+                            ),
+                        ),
+                        Some(DropReason::LinkDown) => (
+                            DiagnosticKind::LinkDown,
+                            "Restore disconnected link on reverse path.".into(),
+                        ),
+                        Some(DropReason::RoutingLoopTtlExpired) => (
+                            DiagnosticKind::RoutingLoop,
+                            format!("Fix routing loop on reverse path near '{rev_drop_node}'."),
+                        ),
+                        Some(DropReason::PacketLoss) | Some(DropReason::PacketCorrupted) => (
+                            DiagnosticKind::PacketLoss,
+                            "Inspect packet loss/corruption on reverse-path links.".into(),
+                        ),
+                        _ => (
+                            DiagnosticKind::RoutingBlackHole,
+                            format!(
+                                "Add return route on '{rev_drop_node}' back toward '{src_ip}'."
+                            ),
+                        ),
+                    };
                     findings.push(DiagnosticFinding {
-                        kind: DiagnosticKind::RoutingBlackHole,
+                        kind: rkind,
                         certainty: Certainty::Definite,
                         summary: format!(
-                            "Forward path succeeded, but return path from '{}' to '{}' failed: {}",
+                            "Forward path succeeded, but return path from '{}' to '{}' failed at '{}': {}",
                             dst_node,
                             src_ip,
+                            rev_drop_node,
                             rev.drop_detail.as_deref().unwrap_or("dropped")
                         ),
                         evidence: vec![format!("reverse drop_node = {:?}", rev.drop_node)],
@@ -538,10 +645,7 @@ impl NetworkDoctor {
                         affected_nodes: rev.drop_node.clone().into_iter().collect(),
                         affected_links: vec![],
                         blocking_rule_id: rev.blocking_firewall_rule.clone(),
-                        remediation: format!(
-                            "Add return route on '{}' or intermediate routers back toward '{}'.",
-                            dst_node, src_ip
-                        ),
+                        remediation: rrem,
                     });
                 } else {
                     let fwd_links: Vec<&str> = forward_trace
@@ -569,7 +673,7 @@ impl NetworkDoctor {
                                 format!("reverse_links_reversed = {:?}", rev_links),
                             ],
                             analysis_path: analysis_path.clone(),
-                            affected_nodes: vec![source_node.to_string(), dst_node],
+                            affected_nodes: vec![source_node.to_string(), dst_node.clone()],
                             affected_links: vec![],
                             blocking_rule_id: None,
                             remediation:
@@ -579,10 +683,57 @@ impl NetworkDoctor {
                     }
                 }
                 reverse_trace = Some(rev);
+
+                // 4. Verify matching L7 service is running on destination node for app-layer probes
+                if let Some(dn) = engine.topology.node(&dst_node) {
+                    let expected_port = effective_dst_port;
+                    if matches!(proto_lc.as_str(), "http" | "https" | "dns") {
+                        let running_match = dn.services.iter().any(|s| {
+                            s.is_running()
+                                && match (proto_lc.as_str(), s) {
+                                    ("http" | "https", ServiceSpec::Http { port, .. }) => {
+                                        Some(*port) == expected_port
+                                    }
+                                    (
+                                        "http" | "https",
+                                        ServiceSpec::LoadBalancer { listen_port, .. },
+                                    ) => Some(*listen_port) == expected_port,
+                                    ("dns", ServiceSpec::Dns { port, .. }) => {
+                                        Some(*port) == expected_port
+                                    }
+                                    _ => false,
+                                }
+                        });
+                        if !running_match {
+                            service_ok = false;
+                            findings.push(DiagnosticFinding {
+                                kind: DiagnosticKind::ServiceUnavailability,
+                                certainty: Certainty::Definite,
+                                summary: format!(
+                                    "Network reaches '{dst_node}', but no running '{}' service is listening on port {}",
+                                    protocol,
+                                    expected_port.unwrap_or(80)
+                                ),
+                                evidence: vec![format!(
+                                    "destination '{dst_node}' services checked for active port {}",
+                                    expected_port.unwrap_or(80)
+                                )],
+                                analysis_path: analysis_path.clone(),
+                                affected_nodes: vec![dst_node],
+                                affected_links: vec![],
+                                blocking_rule_id: None,
+                                remediation: format!(
+                                    "Start or configure the '{}' service on the destination node.",
+                                    protocol
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
 
-        // Graph alternate path discovery + bottleneck analysis
+        // Graph alternate path discovery + directional bottleneck analysis
         let dst_node_id = forward_trace
             .destination_node
             .clone()
@@ -597,18 +748,23 @@ impl NetworkDoctor {
         let throughput_bottleneck = forward_trace
             .hops
             .iter()
-            .filter_map(|h| h.link_id.as_deref())
-            .filter_map(|lid| engine.topology.link(lid))
-            .min_by_key(|l| l.bandwidth.bps())
-            .map(|l| {
+            .filter_map(|h| {
+                let lid = h.link_id.as_deref()?;
+                let l = engine.topology.link(lid)?;
+                let (bw, lat, _, loss) = l.directional_params(&h.node_id);
+                Some((l.id.clone(), bw, lat, loss))
+            })
+            .min_by_key(|(_, bw, _, _)| bw.bps())
+            .map(|(lid, bw, lat, loss)| {
                 format!(
-                    "link '{}' ({} bandwidth, {} latency, {} loss)",
-                    l.id, l.bandwidth, l.latency, l.packet_loss
+                    "link '{lid}' ({} bandwidth, {} latency, {} loss)",
+                    bw, lat, loss
                 )
             });
 
-        let reachable =
-            forward_trace.delivered && reverse_trace.as_ref().map(|r| r.delivered).unwrap_or(true);
+        let reachable = service_ok
+            && forward_trace.delivered
+            && reverse_trace.as_ref().map(|r| r.delivered).unwrap_or(true);
 
         let answer_summary = if reachable {
             format!(

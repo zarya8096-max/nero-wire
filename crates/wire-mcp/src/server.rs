@@ -563,6 +563,9 @@ impl<'a> McpContext<'a> {
                     .links
                     .retain(|l| l.source.node != node_id && l.target.node != node_id);
                 inst.engine.topology.routes.retain(|r| r.node != node_id);
+                inst.engine
+                    .switch_state
+                    .detect_and_block_loops(&inst.engine.topology);
                 Ok(json!({ "removed": true, "node_id": node_id }))
             }
             "connect_nodes" => {
@@ -571,6 +574,11 @@ impl<'a> McpContext<'a> {
                 validate_safe_identifier(&link_id, "link_id")?;
                 let src: LinkEndpoint = req_str("source")?.parse()?;
                 let dst: LinkEndpoint = req_str("target")?.parse()?;
+                if src == dst {
+                    return Err(WireError::InvalidInput(format!(
+                        "link '{link_id}' cannot connect endpoint '{src}' to itself"
+                    )));
+                }
                 let mut link = Link::new(&link_id, src, dst);
                 if let Some(bw) = args.get("bandwidth").and_then(|v| v.as_str()) {
                     link.bandwidth = bw.parse()?;
@@ -593,6 +601,29 @@ impl<'a> McpContext<'a> {
                         "link '{link_id}' already exists"
                     )));
                 }
+                for (label, ep) in [("source", &link.source), ("target", &link.target)] {
+                    let node = inst.engine.topology.node(&ep.node).ok_or_else(|| {
+                        WireError::NotFound(format!("{label} node '{}' not found", ep.node))
+                    })?;
+                    if node.interface(&ep.interface).is_none() {
+                        return Err(WireError::NotFound(format!(
+                            "{label} interface '{}' not found on node '{}'",
+                            ep.interface, ep.node
+                        )));
+                    }
+                    if let Some(existing) = inst
+                        .engine
+                        .topology
+                        .links
+                        .iter()
+                        .find(|l| l.source == *ep || l.target == *ep)
+                    {
+                        return Err(WireError::Conflict(format!(
+                            "endpoint '{ep}' is already connected to link '{}'",
+                            existing.id
+                        )));
+                    }
+                }
                 inst.engine.topology.links.push(link.clone());
                 inst.engine
                     .switch_state
@@ -609,6 +640,9 @@ impl<'a> McpContext<'a> {
                 let inst = self.manager.get_mut(&lab_id)?;
                 if remove {
                     inst.engine.topology.links.retain(|l| l.id != link_id);
+                    inst.engine
+                        .switch_state
+                        .detect_and_block_loops(&inst.engine.topology);
                     Ok(json!({ "link_id": link_id, "removed": true }))
                 } else {
                     let link = inst.engine.set_link_conditions(
@@ -655,6 +689,9 @@ impl<'a> McpContext<'a> {
                     iface.enabled = en;
                 }
                 let updated = iface.clone();
+                inst.engine
+                    .switch_state
+                    .detect_and_block_loops(&inst.engine.topology);
                 Ok(serde_json::to_value(updated).unwrap())
             }
             "configure_route" => {
@@ -1037,7 +1074,9 @@ impl<'a> McpContext<'a> {
                 let lab_id = req_str("lab_id")?;
                 let snap_id = req_str("snapshot_id")?;
                 let inst = self.manager.get_mut(&lab_id)?;
-                let meta = self.snapshots.restore_into(&snap_id, &mut inst.engine)?;
+                let meta = self
+                    .snapshots
+                    .restore_for_lab(&lab_id, &snap_id, &mut inst.engine)?;
                 Ok(serde_json::to_value(meta).unwrap())
             }
             "export_report" => {

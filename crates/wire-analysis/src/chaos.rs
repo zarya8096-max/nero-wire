@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wire_core::{Bandwidth, PacketLoss, SimDuration, WireError, WireResult};
-use wire_simulator::SimulationEngine;
-use wire_topology::Link;
+use wire_simulator::{PacketRequest, SimulationEngine};
+use wire_topology::{Link, ServiceSpec, Topology};
 
 /// Top-level chaos scenario YAML/JSON file wrapper (`scenario: { ... }`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -26,6 +26,12 @@ pub struct ChaosScenario {
     pub probe_source: Option<String>,
     #[serde(default)]
     pub probe_target: Option<String>,
+    #[serde(default)]
+    pub probe_protocol: Option<String>,
+    #[serde(default)]
+    pub probe_port: Option<u16>,
+    #[serde(default)]
+    pub probe_qname: Option<String>,
     #[serde(default = "default_probe_interval")]
     pub probe_interval: SimDuration,
     #[serde(default)]
@@ -160,14 +166,48 @@ impl ChaosRunner {
                 WireError::ValidationFailed("topology has no target node for chaos probes".into())
             })?;
 
-        // Measure baseline RTT before faults
-        let baseline_ping = engine.ping(&probe_src, &probe_dst, 3, 64)?;
-        let baseline_rtt_ms = baseline_ping.avg_ms;
+        // Infer probe protocol/port when explicit `probe_protocol` is omitted and scenario toggles services
+        let stopped_service = scenario.events.iter().find_map(|e| {
+            if matches!(e.action, ChaosAction::StopService) {
+                e.service.as_deref()
+            } else {
+                None
+            }
+        });
+        let probe_proto =
+            scenario
+                .probe_protocol
+                .clone()
+                .unwrap_or_else(|| match stopped_service {
+                    Some("http") => "http".into(),
+                    Some("dns") => "dns".into(),
+                    Some("database") => "tcp".into(),
+                    _ => "icmp".into(),
+                });
+        let probe_port = scenario.probe_port.or(match probe_proto.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            "dns" => Some(53),
+            "tcp" if stopped_service == Some("database") => Some(5432),
+            _ => None,
+        });
 
         // Sort chaos events by timestamp
         let mut events = scenario.events.clone();
         events.sort_by_key(|e| e.at.as_us());
 
+        // Measure baseline RTT before faults using same probe strategy
+        let (base_ok, base_rtt) = execute_chaos_probe(
+            engine,
+            &probe_src,
+            &probe_dst,
+            &probe_proto,
+            probe_port,
+            scenario.probe_qname.as_deref(),
+        )?;
+        let baseline_rtt_ms = if base_ok { base_rtt } else { 0.0 };
+
+        let start_clock_us = engine.clock.now_us;
         let mut timeline = Vec::new();
         let mut next_ev_idx = 0usize;
         let mut successful = 0usize;
@@ -179,14 +219,25 @@ impl ChaosRunner {
         let mut last_probe_ok = true;
         let mut emergency_stopped = false;
 
-        let mut t_us = 0u64;
-        while t_us <= duration_us {
+        let mut next_probe_us = 0u64;
+        while next_probe_us <= duration_us || next_ev_idx < events.len() {
+            let next_ev_us = events
+                .get(next_ev_idx)
+                .map(|e| e.at.as_us())
+                .filter(|&t| t <= duration_us)
+                .unwrap_or(u64::MAX);
+            if next_probe_us > duration_us && next_ev_us == u64::MAX {
+                break;
+            }
+            let step_t_us = next_probe_us.min(next_ev_us);
+            engine.run_until(start_clock_us.saturating_add(step_t_us));
+
             if let Some(ref flag) = emergency_stop {
                 if flag.load(Ordering::SeqCst) {
                     emergency_stopped = true;
                     engine.restore_snapshot(&baseline_snapshot);
                     timeline.push(ChaosTimelineEntry {
-                        at_secs: t_us as f64 / 1_000_000.0,
+                        at_secs: step_t_us as f64 / 1_000_000.0,
                         kind: "emergency_stop".into(),
                         detail: "Emergency Stop triggered; restored baseline topology".into(),
                         probe_ok: None,
@@ -196,10 +247,11 @@ impl ChaosRunner {
                 }
             }
 
-            // Apply all scheduled chaos events due at or before `t_us`
-            while next_ev_idx < events.len() && events[next_ev_idx].at.as_us() <= t_us {
+            // Apply all scheduled chaos events due at `step_t_us`
+            while next_ev_idx < events.len() && events[next_ev_idx].at.as_us() <= step_t_us {
                 let ev = &events[next_ev_idx];
-                let detail = apply_chaos_event(engine, ev, &baseline_links)?;
+                let detail =
+                    apply_chaos_event(engine, ev, &baseline_links, &baseline_snapshot.topology)?;
                 timeline.push(ChaosTimelineEntry {
                     at_secs: ev.at.as_secs_f64(),
                     kind: format!("{:?}", ev.action).to_ascii_lowercase(),
@@ -210,34 +262,41 @@ impl ChaosRunner {
                 next_ev_idx += 1;
             }
 
-            // Execute probe sample at `t_us`
-            let probe = engine.ping(&probe_src, &probe_dst, 2, 64)?;
-            let ok = probe.received > 0;
-            last_probe_ok = ok;
-            if ok {
-                successful += 1;
-                peak_rtt_ms = peak_rtt_ms.max(probe.avg_ms);
-                if let Some(start_outage) = in_outage_since_us.take() {
-                    let rec = t_us.saturating_sub(start_outage);
-                    total_downtime_us = total_downtime_us.saturating_add(rec);
-                    max_recovery_us = max_recovery_us.max(rec);
+            // Execute probe on probe tick
+            if step_t_us == next_probe_us && next_probe_us <= duration_us {
+                let (ok, rtt_ms) = execute_chaos_probe(
+                    engine,
+                    &probe_src,
+                    &probe_dst,
+                    &probe_proto,
+                    probe_port,
+                    scenario.probe_qname.as_deref(),
+                )?;
+                last_probe_ok = ok;
+                if ok {
+                    successful += 1;
+                    peak_rtt_ms = peak_rtt_ms.max(rtt_ms);
+                    if let Some(start_outage) = in_outage_since_us.take() {
+                        let rec = step_t_us.saturating_sub(start_outage);
+                        total_downtime_us = total_downtime_us.saturating_add(rec);
+                        max_recovery_us = max_recovery_us.max(rec);
+                    }
+                } else {
+                    failed += 1;
+                    if in_outage_since_us.is_none() {
+                        in_outage_since_us = Some(step_t_us);
+                    }
                 }
-            } else {
-                failed += 1;
-                if in_outage_since_us.is_none() {
-                    in_outage_since_us = Some(t_us);
-                }
+
+                timeline.push(ChaosTimelineEntry {
+                    at_secs: step_t_us as f64 / 1_000_000.0,
+                    kind: "probe".into(),
+                    detail: format!("{probe_src} -> {probe_dst} ({probe_proto})"),
+                    probe_ok: Some(ok),
+                    probe_rtt_ms: if ok { Some(rtt_ms) } else { None },
+                });
+                next_probe_us = next_probe_us.saturating_add(interval_us);
             }
-
-            timeline.push(ChaosTimelineEntry {
-                at_secs: t_us as f64 / 1_000_000.0,
-                kind: "probe".into(),
-                detail: format!("{probe_src} -> {probe_dst}"),
-                probe_ok: Some(ok),
-                probe_rtt_ms: if ok { Some(probe.avg_ms) } else { None },
-            });
-
-            t_us = t_us.saturating_add(interval_us);
         }
 
         if let Some(start_outage) = in_outage_since_us {
@@ -313,10 +372,71 @@ impl ChaosRunner {
     }
 }
 
+fn execute_chaos_probe(
+    engine: &mut SimulationEngine,
+    src: &str,
+    dst: &str,
+    proto: &str,
+    port: Option<u16>,
+    qname: Option<&str>,
+) -> WireResult<(bool, f64)> {
+    match proto {
+        "http" | "https" => {
+            let p = port.unwrap_or(if proto == "https" { 443 } else { 80 });
+            let r = engine.http_request(src, dst, p, "/")?;
+            Ok((r.success, r.total_time_ms))
+        }
+        "dns" => {
+            let q = qname.unwrap_or("portal.corp.local");
+            let r = engine.dns_lookup(src, Some(dst), q)?;
+            Ok((r.resolved, r.latency_ms))
+        }
+        "tcp" => {
+            let p = port.unwrap_or(80);
+            let tr = engine.send_packet(PacketRequest {
+                source_node: src.to_string(),
+                destination: dst.to_string(),
+                protocol: "tcp".into(),
+                dst_port: Some(p),
+                src_port: None,
+                payload_bytes: 32,
+                ttl: 64,
+                http_path: None,
+                dns_qname: None,
+            })?;
+            if !tr.delivered {
+                return Ok((false, 0.0));
+            }
+            let svc_ok = tr
+                .destination_node
+                .as_deref()
+                .and_then(|nid| engine.topology.node(nid))
+                .map(|n| {
+                    n.services.iter().any(|s| {
+                        s.is_running()
+                            && match s {
+                                ServiceSpec::Database { port: dp, .. } => *dp == p,
+                                ServiceSpec::Http { port: dp, .. } => *dp == p,
+                                ServiceSpec::Custom { port: Some(dp), .. } => *dp == p,
+                                _ => false,
+                            }
+                    })
+                })
+                .unwrap_or(false);
+            Ok((svc_ok, (tr.total_latency_us as f64 * 2.0) / 1000.0))
+        }
+        _ => {
+            let p = engine.ping(src, dst, 2, 64)?;
+            Ok((p.received > 0, p.avg_ms))
+        }
+    }
+}
+
 fn apply_chaos_event(
     engine: &mut SimulationEngine,
     ev: &ChaosEventSpec,
     baseline_links: &HashMap<String, Link>,
+    baseline_topo: &Topology,
 ) -> WireResult<String> {
     match ev.action {
         ChaosAction::Disconnect => {
@@ -555,11 +675,14 @@ fn apply_chaos_event(
                     );
                 }
                 for n in &mut engine.topology.nodes {
-                    n.enabled = true;
-                    for s in &mut n.services {
-                        s.set_running(true);
+                    if let Some(bn) = baseline_topo.node(&n.id) {
+                        n.enabled = bn.enabled;
+                        for (s, bs) in n.services.iter_mut().zip(bn.services.iter()) {
+                            s.set_running(bs.is_running());
+                        }
                     }
                 }
+                engine.switch_state.detect_and_block_loops(&engine.topology);
                 Ok("restored all links, nodes, and services to baseline".into())
             }
         }

@@ -30,10 +30,11 @@ impl SwitchState {
         Self::default()
     }
 
-    /// Scans switch-to-switch cycles (simple spanning tree) and blocks redundant ports to break L2 loops.
+    /// Scans switch-to-switch cycles per VLAN (PVST) and blocks redundant ports to break L2 loops,
+    /// ignoring disabled interfaces and routed Layer 3 ports on `Layer3Switch` nodes.
     pub fn detect_and_block_loops(&mut self, topo: &Topology) -> Vec<String> {
         self.blocked_ports.clear();
-        let mut newly_blocked = Vec::new();
+        let mut blocked_set: HashSet<String> = HashSet::new();
         let switch_ids: HashSet<&str> = topo
             .nodes
             .iter()
@@ -42,58 +43,122 @@ impl SwitchState {
             .collect();
 
         if switch_ids.len() < 2 {
-            return newly_blocked;
+            return Vec::new();
         }
 
-        // Build spanning forest over switch-to-switch links via BFS
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut tree_links: HashSet<&str> = HashSet::new();
-        let mut sorted_switches: Vec<&str> = switch_ids.iter().copied().collect();
-        sorted_switches.sort_unstable();
-
-        for &root in &sorted_switches {
-            if !visited.insert(root) {
-                continue;
+        let is_l2_port = |node_id: &str, iface_name: &str| -> Option<&Interface> {
+            let n = topo.node(node_id)?;
+            let iface = n.interface(iface_name)?;
+            if !iface.enabled {
+                return None;
             }
-            let mut q = VecDeque::new();
-            q.push_back(root);
-            while let Some(u) = q.pop_front() {
-                for l in &topo.links {
-                    if !l.up {
-                        continue;
-                    }
-                    let (a, b) = (l.source.node.as_str(), l.target.node.as_str());
-                    if !switch_ids.contains(a) || !switch_ids.contains(b) {
-                        continue;
-                    }
-                    let neighbor = if a == u {
-                        b
-                    } else if b == u {
-                        a
+            // Routed L3 SVI/router ports on Layer3Switch do not bridge L2 frames across subnets
+            if iface.address.is_some() || iface.ipv6_address.is_some() {
+                return None;
+            }
+            Some(iface)
+        };
+
+        let port_carries_vlan = |iface: &Interface, vid: u16| -> bool {
+            match &iface.switch_port {
+                Some(SwitchPortMode::Access { vlan }) => *vlan == vid,
+                Some(SwitchPortMode::Trunk { allowed_vlans, .. }) => {
+                    allowed_vlans.is_empty() || allowed_vlans.contains(&vid)
+                }
+                None => iface.vlan_id.unwrap_or(1) == vid,
+            }
+        };
+
+        let port_vlans = |iface: &Interface| -> Vec<u16> {
+            match &iface.switch_port {
+                Some(SwitchPortMode::Access { vlan }) => vec![*vlan],
+                Some(SwitchPortMode::Trunk {
+                    allowed_vlans,
+                    native_vlan,
+                }) => {
+                    if !allowed_vlans.is_empty() {
+                        allowed_vlans.clone()
                     } else {
-                        continue;
-                    };
-                    if visited.insert(neighbor) {
-                        tree_links.insert(l.id.as_str());
-                        q.push_back(neighbor);
+                        vec![native_vlan.unwrap_or(1)]
                     }
                 }
+                None => vec![iface.vlan_id.unwrap_or(1)],
             }
-        }
+        };
 
+        // Collect all qualifying switch-to-switch L2 links and candidate VLANs
+        let mut candidate_links = Vec::new();
+        let mut vlans: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
         for l in &topo.links {
             if !l.up {
                 continue;
             }
-            if switch_ids.contains(l.source.node.as_str())
-                && switch_ids.contains(l.target.node.as_str())
-                && !tree_links.contains(l.id.as_str())
-            {
-                let port_key = format!("{}:{}", l.target.node, l.target.interface);
-                self.blocked_ports.insert(port_key.clone());
-                newly_blocked.push(port_key);
+            let (a, b) = (l.source.node.as_str(), l.target.node.as_str());
+            if !switch_ids.contains(a) || !switch_ids.contains(b) {
+                continue;
+            }
+            let Some(sa) = is_l2_port(a, &l.source.interface) else {
+                continue;
+            };
+            let Some(sb) = is_l2_port(b, &l.target.interface) else {
+                continue;
+            };
+            for v in port_vlans(sa).into_iter().chain(port_vlans(sb)) {
+                vlans.insert(v);
+            }
+            candidate_links.push((l, sa, sb));
+        }
+
+        let mut sorted_switches: Vec<&str> = switch_ids.iter().copied().collect();
+        sorted_switches.sort_unstable();
+
+        for vid in vlans {
+            let vlan_links: Vec<&wire_topology::Link> = candidate_links
+                .iter()
+                .filter(|(_, sa, sb)| port_carries_vlan(sa, vid) && port_carries_vlan(sb, vid))
+                .map(|(l, _, _)| *l)
+                .collect();
+            if vlan_links.is_empty() {
+                continue;
+            }
+
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut tree_links: HashSet<&str> = HashSet::new();
+            for &root in &sorted_switches {
+                if !visited.insert(root) {
+                    continue;
+                }
+                let mut q = VecDeque::new();
+                q.push_back(root);
+                while let Some(u) = q.pop_front() {
+                    for l in &vlan_links {
+                        let (a, b) = (l.source.node.as_str(), l.target.node.as_str());
+                        let neighbor = if a == u {
+                            b
+                        } else if b == u {
+                            a
+                        } else {
+                            continue;
+                        };
+                        if visited.insert(neighbor) {
+                            tree_links.insert(l.id.as_str());
+                            q.push_back(neighbor);
+                        }
+                    }
+                }
+            }
+
+            for l in &vlan_links {
+                if !tree_links.contains(l.id.as_str()) {
+                    let port_key = format!("{}:{}", l.target.node, l.target.interface);
+                    self.blocked_ports.insert(port_key.clone());
+                    blocked_set.insert(port_key);
+                }
             }
         }
+
+        let mut newly_blocked: Vec<String> = blocked_set.into_iter().collect();
+        newly_blocked.sort();
         newly_blocked
     }
 

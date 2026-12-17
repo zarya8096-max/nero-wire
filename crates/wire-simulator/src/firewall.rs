@@ -42,12 +42,16 @@ struct ConntrackEntry {
     dst_port: u16,
 }
 
-/// Runtime stateful firewall state (connection tracking, hit counters, and logs).
+/// Runtime stateful firewall state (connection tracking, reverse NAT sessions, hit counters, and logs).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FirewallState {
     /// `(node_id:rule_id) -> hit count`
     pub hit_counters: BTreeMap<String, u64>,
     conntrack: HashSet<ConntrackEntry>,
+    #[serde(default)]
+    dnat_sessions: BTreeMap<String, (IpAddr, Option<u16>)>,
+    #[serde(default)]
+    snat_sessions: BTreeMap<String, IpAddr>,
     pub logs: Vec<FirewallLogEntry>,
 }
 
@@ -189,16 +193,25 @@ impl FirewallState {
         }
     }
 
-    /// Applies destination NAT / Port Forwarding rules on ingress if configured on `node_id`.
+    /// Applies destination NAT / Port Forwarding rules on ingress if configured on `node_id`,
+    /// recording reverse NAT state so backend return packets rewrite their source back to the WAN IP/port.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_dnat(
+        &mut self,
         topo: &Topology,
         node_id: &str,
+        src_ip: IpAddr,
         dst_ip: IpAddr,
+        src_port: Option<u16>,
         dst_port: Option<u16>,
+        dst_is_local_node: bool,
     ) -> (IpAddr, Option<u16>, Option<String>) {
         if let Some(node) = topo.node(node_id) {
             for rule in &node.nat_rules {
                 if matches!(rule.kind, NatKind::Dnat | NatKind::PortForward) {
+                    if rule.kind == NatKind::PortForward && !dst_is_local_node {
+                        continue;
+                    }
                     let port_ok = match (rule.match_dst_port, dst_port) {
                         (Some(mp), Some(dp)) => mp == dp,
                         (None, _) => true,
@@ -206,7 +219,17 @@ impl FirewallState {
                     };
                     if port_ok {
                         if let Some(tip) = rule.target_ip {
-                            return (tip, rule.target_port.or(dst_port), Some(rule.id.clone()));
+                            if tip.is_ipv4() != dst_ip.is_ipv4() || tip == dst_ip {
+                                continue;
+                            }
+                            let new_port = rule.target_port.or(dst_port);
+                            let key = format!(
+                                "{node_id}|{tip}|{}|{src_ip}|{}",
+                                new_port.unwrap_or(0),
+                                src_port.unwrap_or(0)
+                            );
+                            self.dnat_sessions.insert(key, (dst_ip, dst_port));
+                            return (tip, new_port, Some(rule.id.clone()));
                         }
                     }
                 }
@@ -215,12 +238,35 @@ impl FirewallState {
         (dst_ip, dst_port, None)
     }
 
-    /// Applies source NAT / Masquerade translation on egress if configured on `node_id`.
+    /// Reverses a prior DNAT translation on return traffic exiting `node_id`.
+    pub fn reverse_dnat(
+        &self,
+        node_id: &str,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
+    ) -> Option<(IpAddr, Option<u16>)> {
+        let key = format!(
+            "{node_id}|{src_ip}|{}|{dst_ip}|{}",
+            src_port.unwrap_or(0),
+            dst_port.unwrap_or(0)
+        );
+        self.dnat_sessions.get(&key).cloned()
+    }
+
+    /// Applies source NAT / Masquerade translation on egress if configured on `node_id`,
+    /// recording reverse mapping so return packets un-translate back to the LAN client.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_snat(
+        &mut self,
         topo: &Topology,
         node_id: &str,
         out_iface: &str,
         src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
     ) -> (IpAddr, Option<String>) {
         if let Some(node) = topo.node(node_id) {
             for rule in &node.nat_rules {
@@ -231,12 +277,25 @@ impl FirewallState {
                         .map(|o| o == out_iface)
                         .unwrap_or(true);
                     if iface_ok {
-                        if let Some(tip) = rule.target_ip {
-                            return (tip, Some(rule.id.clone()));
-                        }
-                        if let Some(iface) = node.interface(out_iface) {
-                            if let Some(addr) = iface.address {
-                                return (addr.addr(), Some(rule.id.clone()));
+                        let candidate_ip = rule.target_ip.or_else(|| {
+                            let iface = node.interface(out_iface)?;
+                            if src_ip.is_ipv4() {
+                                iface.address.filter(|c| c.is_ipv4()).map(|c| c.addr())
+                            } else {
+                                iface.ipv6_address.map(|c| c.addr()).or_else(|| {
+                                    iface.address.filter(|c| c.is_ipv6()).map(|c| c.addr())
+                                })
+                            }
+                        });
+                        if let Some(tip) = candidate_ip {
+                            if tip.is_ipv4() == src_ip.is_ipv4() && tip != src_ip {
+                                let key = format!(
+                                    "{node_id}|{tip}|{}|{dst_ip}|{}",
+                                    src_port.unwrap_or(0),
+                                    dst_port.unwrap_or(0)
+                                );
+                                self.snat_sessions.insert(key, src_ip);
+                                return (tip, Some(rule.id.clone()));
                             }
                         }
                     }
@@ -244,6 +303,23 @@ impl FirewallState {
             }
         }
         (src_ip, None)
+    }
+
+    /// Reverses a prior SNAT/Masquerade translation for return packets arriving at `node_id`.
+    pub fn reverse_snat(
+        &self,
+        node_id: &str,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
+    ) -> Option<IpAddr> {
+        let key = format!(
+            "{node_id}|{dst_ip}|{}|{src_ip}|{}",
+            dst_port.unwrap_or(0),
+            src_port.unwrap_or(0)
+        );
+        self.snat_sessions.get(&key).copied()
     }
 
     pub fn active_conntrack_count(&self) -> usize {

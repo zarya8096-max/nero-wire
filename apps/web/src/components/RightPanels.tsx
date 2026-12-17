@@ -103,6 +103,7 @@ export const RightPanels: React.FC<Props> = ({
   const [newRouteDst, setNewRouteDst] = useState("0.0.0.0/0");
   const [newRouteGw, setNewRouteGw] = useState("");
   const [newFwId, setNewFwId] = useState("deny-port");
+  const [newFwChain, setNewFwChain] = useState("forward");
   const [newFwAction, setNewFwAction] = useState("deny");
   const [newFwProto, setNewFwProto] = useState("tcp");
   const [newFwPort, setNewFwPort] = useState("80");
@@ -137,7 +138,28 @@ export const RightPanels: React.FC<Props> = ({
     }
   }, [selectedLink]);
 
-  // Auto-sync first real link ID into default chaos scenario when lab changes
+  // Reset tab results & load benchmark history when active lab switches
+  useEffect(() => {
+    setDoctorRes(null);
+    setBenchComparison(null);
+    setChaosRes(null);
+    if (!activeLabId) {
+      setBenchHistory([]);
+      setChaosYaml(DEFAULT_CHAOS_YAML);
+      return;
+    }
+    const firstLink = topology?.links[0]?.id ?? "link-01";
+    setChaosYaml(firstLink !== "link-01" ? DEFAULT_CHAOS_YAML.replaceAll("link: link-01", `link: ${firstLink}`) : DEFAULT_CHAOS_YAML);
+    api
+      .listBenchmarks(activeLabId)
+      .then((res) => {
+        setBenchHistory(res.runs ?? []);
+        setBenchComparison(res.latest_comparison ?? null);
+      })
+      .catch(() => setBenchHistory([]));
+  }, [activeLabId]);
+
+  // Auto-sync first real link ID when links appear on an existing lab
   useEffect(() => {
     if (topology && topology.links.length > 0) {
       const firstLink = topology.links[0].id;
@@ -147,7 +169,7 @@ export const RightPanels: React.FC<Props> = ({
           : prev
       );
     }
-  }, [topology?.project.name]);
+  }, [topology?.links[0]?.id]);
 
   const latestBench = benchHistory[0] ?? null;
   const selNodeMetric = selectedNode ? metrics?.nodes.find((n) => n.node_id === selectedNode.id) : null;
@@ -227,11 +249,18 @@ export const RightPanels: React.FC<Props> = ({
                     className="btn"
                     style={{ padding: "1px 6px", fontSize: 10.5 }}
                     onClick={async () => {
-                      const nextName = `eth${selectedNode.interfaces.length}`;
-                      await api.patchNode(activeLabId, selectedNode.id, {
-                        interfaces: [...selectedNode.interfaces, { name: nextName, mtu: 1500, enabled: true }],
-                      });
-                      onRefresh();
+                      const usedNames = new Set(selectedNode.interfaces.map((i) => i.name));
+                      let n = 0;
+                      while (usedNames.has(`eth${n}`)) n += 1;
+                      const nextName = `eth${n}`;
+                      try {
+                        await api.patchNode(activeLabId, selectedNode.id, {
+                          interfaces: [...selectedNode.interfaces, { name: nextName, mtu: 1500, enabled: true }],
+                        });
+                        onRefresh();
+                      } catch (e) {
+                        onStatus(String(e));
+                      }
                     }}
                   >
                     + {tr.add}
@@ -246,37 +275,62 @@ export const RightPanels: React.FC<Props> = ({
                       </span>
                     </div>
                     <input
+                      key={`${selectedNode.id}:${iface.name}:${iface.address ?? ""}:${iface.ipv6_address ?? ""}`}
                       className="inp mono"
                       style={{ width: "100%", fontSize: 11 }}
                       defaultValue={iface.address ?? iface.ipv6_address ?? ""}
-                      placeholder="e.g. 10.0.1.2/24"
+                      placeholder="e.g. 10.0.1.2/24 or fd00:1::2/64"
                       onBlur={async (e) => {
                         const val = e.target.value.trim();
-                        if (val === (iface.address ?? "")) return;
-                        const updated = selectedNode.interfaces.map((x, i) =>
-                          i === idx ? { ...x, address: val || null } : x
-                        );
-                        await api.patchNode(activeLabId, selectedNode.id, { interfaces: updated });
-                        onStatus(`Updated ${selectedNode.id}:${iface.name} address`);
-                        onRefresh();
+                        const current = iface.address ?? iface.ipv6_address ?? "";
+                        if (val === current) return;
+                        const updated = selectedNode.interfaces.map((x, i) => {
+                          if (i !== idx) return x;
+                          if (!val) return { ...x, address: null, ipv6_address: null };
+                          if (val.includes(":")) return { ...x, ipv6_address: val, address: null };
+                          return { ...x, address: val, ipv6_address: null };
+                        });
+                        try {
+                          await api.patchNode(activeLabId, selectedNode.id, { interfaces: updated });
+                          onStatus(`Updated ${selectedNode.id}:${iface.name} address`);
+                          onRefresh();
+                        } catch (err) {
+                          onStatus(String(err));
+                        }
                       }}
                     />
                   </div>
                 ))}
 
-                <div className="sec-hdr"><span>{tr.staticRoutes} ({selectedNode.routes.length})</span></div>
-                {selectedNode.routes.map((r, i) => (
-                  <div key={i} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, padding: "3px 0", borderBottom: "1px solid var(--border)" }}>
-                    <span>{r.destination} via {r.gateway ?? "direct"} (m:{r.metric})</span>
-                    <button
-                      className="btn danger"
-                      style={{ padding: "1px 5px", fontSize: 10 }}
-                      onClick={() => api.deleteRoute(activeLabId, selectedNode.id, i).then(onRefresh)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                {(() => {
+                  const globalNodeRoutes = (topology?.routes ?? []).filter((r) => r.node === selectedNode.id);
+                  const effectiveRoutes = [
+                    ...selectedNode.routes.map((r, i) => ({ r, deleteIndex: i })),
+                    ...globalNodeRoutes.map((r, gi) => ({ r, deleteIndex: selectedNode.routes.length + gi })),
+                  ];
+                  return (
+                    <>
+                      <div className="sec-hdr"><span>{tr.staticRoutes} ({effectiveRoutes.length})</span></div>
+                      {effectiveRoutes.map(({ r, deleteIndex }) => (
+                        <div key={`${deleteIndex}-${r.destination}`} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, padding: "3px 0", borderBottom: "1px solid var(--border)" }}>
+                          <span>{r.destination} via {r.gateway ?? "direct"} (m:{r.metric})</span>
+                          <button
+                            className="btn danger"
+                            style={{ padding: "1px 5px", fontSize: 10 }}
+                            onClick={() =>
+                              api
+                                .deleteRoute(activeLabId, selectedNode.id, deleteIndex)
+                                .then(onRefresh)
+                                .catch((e) => onStatus(String(e)))
+                            }
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  );
+                })()}
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 4, marginTop: 6 }}>
                   <input className="inp mono" value={newRouteDst} onChange={(e) => setNewRouteDst(e.target.value)} placeholder="CIDR" />
                   <input className="inp mono" value={newRouteGw} onChange={(e) => setNewRouteGw(e.target.value)} placeholder="Gateway IP" />
@@ -284,13 +338,17 @@ export const RightPanels: React.FC<Props> = ({
                     className="btn"
                     onClick={async () => {
                       if (!newRouteDst) return;
-                      await api.addRoute(activeLabId, selectedNode.id, {
-                        destination: newRouteDst,
-                        gateway: newRouteGw || null,
-                        metric: 100,
-                      });
-                      setNewRouteGw("");
-                      onRefresh();
+                      try {
+                        await api.addRoute(activeLabId, selectedNode.id, {
+                          destination: newRouteDst,
+                          gateway: newRouteGw || null,
+                          metric: 100,
+                        });
+                        setNewRouteGw("");
+                        onRefresh();
+                      } catch (e) {
+                        onStatus(String(e));
+                      }
                     }}
                   >
                     {tr.add}
@@ -301,22 +359,32 @@ export const RightPanels: React.FC<Props> = ({
                 {selectedNode.firewall_rules.map((r) => (
                   <div key={r.id} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, padding: "4px 0", borderBottom: "1px solid var(--border)" }}>
                     <span>
-                      <span className={`pill ${r.action === "allow" ? "ok" : "err"}`} style={{ marginRight: 5 }}>
+                      <span className={`pill ${r.action === "allow" ? "ok" : "err"}`} style={{ marginInlineEnd: 5 }}>
                         {r.action.toUpperCase()}
                       </span>
-                      {r.id} ({r.protocol}{typeof r.dst_port === "number" ? `:${r.dst_port}` : ""})
+                      {r.id} [{r.chain}] ({r.protocol}{typeof r.dst_port === "number" ? `:${r.dst_port}` : ""})
                     </span>
                     <button
                       className="btn danger"
                       style={{ padding: "1px 5px", fontSize: 10 }}
-                      onClick={() => api.deleteFirewallRule(activeLabId, selectedNode.id, r.id).then(onRefresh)}
+                      onClick={() =>
+                        api
+                          .deleteFirewallRule(activeLabId, selectedNode.id, r.id)
+                          .then(onRefresh)
+                          .catch((e) => onStatus(String(e)))
+                      }
                     >
                       ×
                     </button>
                   </div>
                 ))}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 68px 60px 54px auto", gap: 4, marginTop: 6 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 64px 62px 54px 48px auto", gap: 4, marginTop: 6 }}>
                   <input className="inp mono" value={newFwId} onChange={(e) => setNewFwId(e.target.value)} placeholder="rule-id" />
+                  <select className="inp" value={newFwChain} onChange={(e) => setNewFwChain(e.target.value)}>
+                    <option value="forward">fwd</option>
+                    <option value="input">in</option>
+                    <option value="output">out</option>
+                  </select>
                   <select className="inp" value={newFwAction} onChange={(e) => setNewFwAction(e.target.value)}>
                     <option value="deny">deny</option>
                     <option value="allow">allow</option>
@@ -332,17 +400,29 @@ export const RightPanels: React.FC<Props> = ({
                   <button
                     className="btn"
                     onClick={async () => {
-                      await api.addFirewallRule(activeLabId, selectedNode.id, {
-                        id: newFwId || `rule-${Date.now() % 1000}`,
-                        chain: "forward",
-                        action: newFwAction,
-                        protocol: newFwProto,
-                        dst_port: newFwPort ? Number(newFwPort) : null,
-                        priority: 15,
-                        stateful: true,
-                        enabled: true,
-                      });
-                      onRefresh();
+                      const existingIds = new Set(selectedNode.firewall_rules.map((r) => r.id));
+                      let candidateId = newFwId.trim() || `rule-${selectedNode.firewall_rules.length + 1}`;
+                      let suffix = selectedNode.firewall_rules.length + 1;
+                      while (existingIds.has(candidateId)) {
+                        candidateId = `${newFwId.trim() || "rule"}-${suffix}`;
+                        suffix += 1;
+                      }
+                      try {
+                        await api.addFirewallRule(activeLabId, selectedNode.id, {
+                          id: candidateId,
+                          chain: newFwChain,
+                          action: newFwAction,
+                          protocol: newFwProto,
+                          dst_port: newFwPort ? Number(newFwPort) : null,
+                          priority: 15,
+                          stateful: true,
+                          enabled: true,
+                        });
+                        setNewFwId(`rule-${suffix + 1}`);
+                        onRefresh();
+                      } catch (e) {
+                        onStatus(String(e));
+                      }
                     }}
                   >
                     {tr.add}
@@ -352,14 +432,33 @@ export const RightPanels: React.FC<Props> = ({
                 {selectedNode.services.length > 0 && (
                   <>
                     <div className="sec-hdr"><span>{tr.services} ({selectedNode.services.length})</span></div>
-                    {selectedNode.services.map((svc, idx) => (
-                      <div key={idx} className="mono" style={{ display: "flex", justifyContent: "space-between", padding: "4px 6px", background: "var(--bg-surface)", borderRadius: 4, marginBottom: 4, fontSize: 11 }}>
-                        <span>{String(svc.kind).toUpperCase()} {svc.port ? `:${svc.port}` : svc.listen_port ? `:${svc.listen_port}` : ""}</span>
-                        <span className={`pill ${svc.running !== false ? "ok" : "err"}`}>
-                          {svc.running !== false ? tr.running : tr.stopped}
-                        </span>
-                      </div>
-                    ))}
+                    {selectedNode.services.map((svc, idx) => {
+                      const isUp = svc.running !== false;
+                      return (
+                        <div key={idx} className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "4px 6px", background: "var(--bg-surface)", borderRadius: 4, marginBottom: 4, fontSize: 11 }}>
+                          <span>{String(svc.kind).toUpperCase()} {svc.port ? `:${svc.port}` : svc.listen_port ? `:${svc.listen_port}` : ""}</span>
+                          <button
+                            className={`pill ${isUp ? "ok" : "err"}`}
+                            style={{ cursor: "pointer", border: "none" }}
+                            title="Toggle service state"
+                            onClick={async () => {
+                              const updatedSvcs = selectedNode.services.map((s, si) =>
+                                si === idx ? { ...s, running: !isUp } : s
+                              );
+                              try {
+                                await api.patchNode(activeLabId, selectedNode.id, { services: updatedSvcs });
+                                onStatus(`${selectedNode.id}:${svc.kind} ${!isUp ? "started" : "stopped"}`);
+                                onRefresh();
+                              } catch (e) {
+                                onStatus(String(e));
+                              }
+                            }}
+                          >
+                            {isUp ? tr.running : tr.stopped}
+                          </button>
+                        </div>
+                      );
+                    })}
                   </>
                 )}
               </div>

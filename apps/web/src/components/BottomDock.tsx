@@ -29,6 +29,7 @@ interface Props {
   onSetBottomTab: (t: BottomTab) => void;
   onSetTermNodeId: (id: string) => void;
   onSetPacketFilter: (f: string) => void;
+  onApplyPacketFilter: (f: string) => void;
   onRefresh: () => void;
   onStatus: (msg: string) => void;
 }
@@ -50,6 +51,7 @@ export const BottomDock: React.FC<Props> = ({
   onSetBottomTab,
   onSetTermNodeId,
   onSetPacketFilter,
+  onApplyPacketFilter,
   onRefresh,
   onStatus,
 }) => {
@@ -225,17 +227,19 @@ export const BottomDock: React.FC<Props> = ({
                   placeholder="Filter DSL: ip.src == 10.0.1.2 && protocol == HTTP"
                   value={packetFilter}
                   onChange={(e) => onSetPacketFilter(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") onRefresh(); }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") onApplyPacketFilter(packetFilter);
+                  }}
                 />
-                <button className="btn primary" onClick={onRefresh}>{tr.filterBtn}</button>
+                <button className="btn primary" onClick={() => onApplyPacketFilter(packetFilter)}>
+                  {tr.filterBtn}
+                </button>
                 <div className="btn-group">
                   {FILTER_CHIPS.map((c) => (
                     <button
                       key={c.label}
                       className={packetFilter === c.expr ? "active" : ""}
-                      onClick={() => {
-                        onSetPacketFilter(c.expr);
-                      }}
+                      onClick={() => onApplyPacketFilter(c.expr)}
                     >
                       {c.label}
                     </button>
@@ -263,9 +267,21 @@ export const BottomDock: React.FC<Props> = ({
                     }}
                   />
                 </label>
-                <a className="btn" href={api.exportPacketsUrl(activeLabId, "pcap")}>PCAP</a>
-                <a className="btn" href={api.exportPacketsUrl(activeLabId, "pcapng")}>PCAPNG</a>
-                <a className="btn" href={api.exportPacketsUrl(activeLabId, "csv")}>CSV</a>
+                {(["pcap", "pcapng", "csv"] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    className="btn"
+                    onClick={async () => {
+                      try {
+                        await api.downloadFile(api.exportPacketsUrl(activeLabId, fmt), `${activeLabId}-packets.${fmt}`);
+                      } catch (err) {
+                        onStatus(String(err));
+                      }
+                    }}
+                  >
+                    {fmt.toUpperCase()}
+                  </button>
+                ))}
               </div>
 
               {packetStats && Object.keys(packetStats.protocol_distribution).length > 0 && (
@@ -332,7 +348,7 @@ export const BottomDock: React.FC<Props> = ({
               </div>
             </div>
 
-            <div style={{ overflow: "auto", borderLeft: "1px solid var(--border)", paddingLeft: 10 }}>
+            <div style={{ overflow: "auto", borderInlineStart: "1px solid var(--border)", paddingInlineStart: 10 }}>
               {selectedPacket ? (
                 <>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>

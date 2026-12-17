@@ -592,6 +592,32 @@ export const api = {
     req("POST", `/labs/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapId)}/restore`, {}),
   reportUrl: (id: string, format: string) => `${API}/labs/${encodeURIComponent(id)}/report?format=${format}`,
   exportPacketsUrl: (id: string, format: string) => `${API}/labs/${encodeURIComponent(id)}/packets/export?format=${format}`,
+  downloadFile: async (path: string, fallbackFilename: string): Promise<void> => {
+    const hdrs = authHeaders();
+    const url = path.startsWith(API) || path.startsWith("http") ? path : `${API}${path}`;
+    const resp = await fetch(url, {
+      headers: Object.keys(hdrs).length > 0 ? hdrs : undefined,
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(txt || `HTTP ${resp.status}`);
+    }
+    const cd = resp.headers.get("content-disposition") ?? "";
+    const match = cd.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] ?? fallbackFilename;
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+    }
+  },
 };
 
 export function formatHexDump(hexStr: string): string {

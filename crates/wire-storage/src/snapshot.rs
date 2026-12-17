@@ -122,7 +122,21 @@ pub fn diff_snapshots(before: &LabSnapshot, after: &LabSnapshot) -> SnapshotDiff
         }
     }
 
-    let routes_delta = after.topology.routes.len() as i64 - before.topology.routes.len() as i64;
+    let before_routes = before.topology.routes.len()
+        + before
+            .topology
+            .nodes
+            .iter()
+            .map(|n| n.routes.len())
+            .sum::<usize>();
+    let after_routes = after.topology.routes.len()
+        + after
+            .topology
+            .nodes
+            .iter()
+            .map(|n| n.routes.len())
+            .sum::<usize>();
+    let routes_delta = after_routes as i64 - before_routes as i64;
     let clock_delta_us = after.meta.virtual_clock_us as i64 - before.meta.virtual_clock_us as i64;
 
     SnapshotDiff {
@@ -227,6 +241,29 @@ impl SnapshotStore {
         engine: &mut SimulationEngine,
     ) -> WireResult<SnapshotMeta> {
         let snap = self.get(snapshot_id)?;
+        Self::apply_snapshot(snap, engine)?;
+        Ok(snap.meta.clone())
+    }
+
+    /// Restores a snapshot into `engine` while verifying that it belongs to `lab_id`.
+    pub fn restore_for_lab(
+        &self,
+        lab_id: &str,
+        snapshot_id: &str,
+        engine: &mut SimulationEngine,
+    ) -> WireResult<SnapshotMeta> {
+        let snap = self.get(snapshot_id)?;
+        if snap.meta.lab_id != lab_id {
+            return Err(WireError::InvalidInput(format!(
+                "snapshot '{snapshot_id}' belongs to lab '{}', not '{lab_id}'",
+                snap.meta.lab_id
+            )));
+        }
+        Self::apply_snapshot(snap, engine)?;
+        Ok(snap.meta.clone())
+    }
+
+    fn apply_snapshot(snap: &LabSnapshot, engine: &mut SimulationEngine) -> WireResult<()> {
         match (&snap.meta.kind, &snap.simulation_state) {
             (SnapshotKind::SimulationRuntime, Some(sim)) => {
                 engine.restore_snapshot(sim);
@@ -234,9 +271,10 @@ impl SnapshotStore {
             _ => {
                 engine.topology = snap.topology.clone();
                 engine.topology.normalize();
+                engine.switch_state.detect_and_block_loops(&engine.topology);
             }
         }
-        Ok(snap.meta.clone())
+        Ok(())
     }
 
     pub fn diff(&self, before_id: &str, after_id: &str) -> WireResult<SnapshotDiff> {

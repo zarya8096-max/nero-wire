@@ -366,11 +366,18 @@ fn compute_flow_id(pkt: &ParsedPacket) -> String {
         (Some(sip), Some(dip)) => {
             let sp = pkt.src_port.unwrap_or(0);
             let dp = pkt.dst_port.unwrap_or(0);
-            // Canonical bidirectional flow key
+            let transport = match pkt.protocol {
+                Protocol::Tcp | Protocol::Http | Protocol::Tls => "TCP".to_string(),
+                Protocol::Udp | Protocol::Dns | Protocol::Dhcp | Protocol::Quic => {
+                    "UDP".to_string()
+                }
+                other => other.to_string(),
+            };
+            // Canonical bidirectional L4 flow key so SYN/HTTP/TLS/FIN share one stream ID
             if (sip, sp) <= (dip, dp) {
-                format!("{}:{}-{}:{}-{}", sip, sp, dip, dp, pkt.protocol)
+                format!("{}:{}-{}:{}-{}", sip, sp, dip, dp, transport)
             } else {
-                format!("{}:{}-{}:{}-{}", dip, dp, sip, sp, pkt.protocol)
+                format!("{}:{}-{}:{}-{}", dip, dp, sip, sp, transport)
             }
         }
         _ => match (pkt.src_mac, pkt.dst_mac) {
@@ -1150,6 +1157,40 @@ impl PacketBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn build_icmp_time_exceeded(
+        src_mac: MacAddress,
+        dst_mac: MacAddress,
+        vlan: Option<u16>,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        ttl: u8,
+    ) -> Vec<u8> {
+        let is_v6 = matches!(src_ip, IpAddr::V6(_));
+        let icmp_type = if is_v6 { 3 } else { 11 };
+        let mut l4 = vec![icmp_type, 0, 0, 0, 0, 0, 0, 0];
+        let csum = internet_checksum(&l4);
+        l4[2] = (csum >> 8) as u8;
+        l4[3] = csum as u8;
+        Self::build_ip_frame(src_mac, dst_mac, vlan, src_ip, dst_ip, 1, ttl, &l4)
+    }
+
+    /// Builds a valid BOOTP/DHCP payload (magic cookie 99.130.83.99 + option 53 message type).
+    pub fn build_dhcp_payload(op: u8, xid: u32, msg_type: u8, yiaddr: Ipv4Addr) -> Vec<u8> {
+        let mut buf = vec![0u8; 244];
+        buf[0] = op;
+        buf[1] = 1; // htype Ethernet
+        buf[2] = 6; // hlen
+        buf[4..8].copy_from_slice(&xid.to_be_bytes());
+        buf[16..20].copy_from_slice(&yiaddr.octets());
+        buf[236..240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic cookie
+        buf[240] = 53; // Option 53: DHCP Message Type
+        buf[241] = 1;
+        buf[242] = msg_type;
+        buf[243] = 255; // End
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn build_tcp(
         src_mac: MacAddress,
         dst_mac: MacAddress,
@@ -1402,5 +1443,52 @@ mod tests {
         assert_eq!(pkt.protocol, Protocol::Tls);
         assert!(pkt.encrypted);
         assert!(pkt.tls.as_ref().unwrap().encrypted_payload);
+    }
+
+    #[test]
+    fn flow_id_unifies_tcp_handshake_http_and_tls_on_same_five_tuple() {
+        let smac = MacAddress::deterministic("a", "eth0");
+        let dmac = MacAddress::deterministic("b", "eth0");
+        let sip: IpAddr = "10.0.1.2".parse().unwrap();
+        let dip: IpAddr = "10.0.2.2".parse().unwrap();
+
+        let syn_raw = PacketBuilder::build_tcp(
+            smac,
+            dmac,
+            None,
+            sip,
+            dip,
+            64,
+            51234,
+            80,
+            10,
+            0,
+            TcpFlags {
+                syn: true,
+                ..Default::default()
+            },
+            b"",
+        );
+        let http_raw = PacketBuilder::build_tcp(
+            dmac,
+            smac,
+            None,
+            dip,
+            sip,
+            64,
+            80,
+            51234,
+            20,
+            11,
+            TcpFlags {
+                psh: true,
+                ack: true,
+                ..Default::default()
+            },
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let p_syn = parse_ethernet_frame(1, 0, "n1", "eth0", PacketDirection::Outbound, &syn_raw);
+        let p_http = parse_ethernet_frame(2, 10, "n1", "eth0", PacketDirection::Inbound, &http_raw);
+        assert_eq!(p_syn.flow_id, p_http.flow_id);
     }
 }

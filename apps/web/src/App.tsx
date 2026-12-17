@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   CaptureStats,
@@ -160,41 +160,59 @@ export function App() {
     }
   }, [activeLabId]);
 
-  const refreshActiveLab = useCallback(
-    async (labId: string) => {
-      try {
-        const [data, pktRes, pStats, evRes, snapRes] = await Promise.all([
-          api.getLab(labId),
-          api.queryPackets(labId, packetFilter),
-          api.packetStats(labId),
-          api.events(labId),
-          api.listSnapshots(labId),
-        ]);
-        setLabInfo(data.info);
-        setTopology(data.topology);
-        setValidation(data.validation);
-        setMetrics(data.metrics);
-        setPackets(pktRes.packets);
-        setPacketStats(pStats);
-        setEvents(evRes.events);
-        setSnapshots(snapRes.snapshots);
-        if (data.topology.nodes.length > 0) {
-          if (!termNodeId || !data.topology.nodes.some((n) => n.id === termNodeId)) {
-            setTermNodeId(data.topology.nodes[0].id);
-          }
-          if (!diagSrc || !data.topology.nodes.some((n) => n.id === diagSrc)) {
-            setDiagSrc(data.topology.nodes[0].id);
-          }
-          if (!diagDst || !data.topology.nodes.some((n) => n.id === diagDst)) {
-            setDiagDst(data.topology.nodes[data.topology.nodes.length - 1].id);
-          }
+  const packetFilterRef = useRef(packetFilter);
+  const termNodeIdRef = useRef(termNodeId);
+  const diagSrcRef = useRef(diagSrc);
+  const diagDstRef = useRef(diagDst);
+  packetFilterRef.current = packetFilter;
+  termNodeIdRef.current = termNodeId;
+  diagSrcRef.current = diagSrc;
+  diagDstRef.current = diagDst;
+
+  const refreshActiveLab = useCallback(async (labId: string, filterOverride?: string) => {
+    const activeFilter = filterOverride !== undefined ? filterOverride : packetFilterRef.current;
+    try {
+      const [data, pktRes, pStats, evRes, snapRes] = await Promise.all([
+        api.getLab(labId),
+        api.queryPackets(labId, activeFilter),
+        api.packetStats(labId),
+        api.events(labId),
+        api.listSnapshots(labId),
+      ]);
+      setLabInfo(data.info);
+      setTopology(data.topology);
+      setValidation(data.validation);
+      setMetrics(data.metrics);
+      setPackets(pktRes.packets);
+      setPacketStats(pStats);
+      setEvents(evRes.events);
+      setSnapshots(snapRes.snapshots);
+      if (data.topology.nodes.length > 0) {
+        if (!termNodeIdRef.current || !data.topology.nodes.some((n) => n.id === termNodeIdRef.current)) {
+          setTermNodeId(data.topology.nodes[0].id);
         }
-        setErrorMessage(null);
-      } catch (e) {
-        setErrorMessage(String(e));
+        if (!diagSrcRef.current || !data.topology.nodes.some((n) => n.id === diagSrcRef.current)) {
+          setDiagSrc(data.topology.nodes[0].id);
+        }
+        if (!diagDstRef.current || !data.topology.nodes.some((n) => n.id === diagDstRef.current)) {
+          setDiagDst(data.topology.nodes[data.topology.nodes.length - 1].id);
+        }
+      }
+      setErrorMessage(null);
+    } catch (e) {
+      setErrorMessage(String(e));
+    }
+  }, []);
+
+  const handleApplyPacketFilter = useCallback(
+    (nextFilter: string) => {
+      setPacketFilter(nextFilter);
+      packetFilterRef.current = nextFilter;
+      if (activeLabId) {
+        refreshActiveLab(activeLabId, nextFilter);
       }
     },
-    [packetFilter, termNodeId, diagSrc, diagDst]
+    [activeLabId, refreshActiveLab]
   );
 
   useEffect(() => {
@@ -283,8 +301,17 @@ export function App() {
           parsed.event_type === "mcp_mutation" ||
           parsed.event_type === "topology_updated" ||
           parsed.event_type === "link_updated" ||
+          parsed.event_type === "link_added" ||
+          parsed.event_type === "link_removed" ||
           parsed.event_type === "node_added" ||
-          parsed.event_type === "node_removed"
+          parsed.event_type === "node_updated" ||
+          parsed.event_type === "node_removed" ||
+          parsed.event_type === "lab_started" ||
+          parsed.event_type === "lab_stopped" ||
+          parsed.event_type === "lab_paused" ||
+          parsed.event_type === "lab_resumed" ||
+          parsed.event_type === "snapshot_restored" ||
+          parsed.event_type === "node_exec"
         ) {
           refreshActiveLab(activeLabId);
         }
@@ -335,63 +362,74 @@ export function App() {
     refreshActiveLab(activeLabId);
   };
 
-  useEffect(() => {
-    const onKey = async (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "Escape") {
-        setConnectFromNode(null);
-        setTool("select");
-        setNewMenuOpen(false);
-        setMoreMenuOpen(false);
-        setLangMenuOpen(false);
-      } else if (e.key === "[") {
-        setShowLeft((v) => !v);
-      } else if (e.key === "]") {
-        setShowRight((v) => !v);
-      } else if (e.key === "`") {
-        setDockCollapsed((v) => !v);
-      } else if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.metaKey) {
-        setTool("select");
-        setConnectFromNode(null);
-      } else if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey) {
-        setTool("connect");
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        handleUndo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        handleRedo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selectedNodes.length === 1 && topology) {
-        const found = topology.nodes.find((n) => n.id === selectedNodes[0]);
-        if (found) setClipboardNode(found);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboardNode && activeLabId) {
-        pushUndo(topology);
-        const copyId = `${clipboardNode.id}-${Math.floor(Math.random() * 90 + 10)}`;
-        await api.addNode(activeLabId, {
-          id: copyId,
-          type: clipboardNode.type,
-          position: { x: (clipboardNode.position?.x ?? 200) + 40, y: (clipboardNode.position?.y ?? 200) + 40 },
-          interfaces: [{ name: "eth0" }],
-        });
-        refreshActiveLab(activeLabId);
-      } else if (e.key === "Delete" && activeLabId) {
-        if (selectedLinkId) {
-          pushUndo(topology);
-          await api.deleteLink(activeLabId, selectedLinkId);
-          setSelectedLinkId(null);
-          refreshActiveLab(activeLabId);
-        } else if (selectedNodes.length > 0) {
-          pushUndo(topology);
-          for (const nid of selectedNodes) await api.deleteNode(activeLabId, nid);
-          setSelectedNodes([]);
-          refreshActiveLab(activeLabId);
-        }
+  const onKeyRef = useRef<(e: KeyboardEvent) => Promise<void>>(async () => {});
+  onKeyRef.current = async (e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "Escape") {
+      setConnectFromNode(null);
+      setTool("select");
+      setNewMenuOpen(false);
+      setMoreMenuOpen(false);
+      setLangMenuOpen(false);
+    } else if (e.key === "[") {
+      setShowLeft((v) => !v);
+    } else if (e.key === "]") {
+      setShowRight((v) => !v);
+    } else if (e.key === "`") {
+      setDockCollapsed((v) => !v);
+    } else if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.metaKey) {
+      setTool("select");
+      setConnectFromNode(null);
+    } else if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey) {
+      setTool("connect");
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      handleUndo();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      handleRedo();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selectedNodes.length === 1 && topology) {
+      const found = topology.nodes.find((n) => n.id === selectedNodes[0]);
+      if (found) setClipboardNode(found);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboardNode && activeLabId && topology) {
+      pushUndo(topology);
+      const existing = new Set(topology.nodes.map((n) => n.id));
+      let n = 1;
+      let copyId = `${clipboardNode.id}-copy`;
+      while (existing.has(copyId)) {
+        n += 1;
+        copyId = `${clipboardNode.id}-copy-${n}`;
       }
+      await api.addNode(activeLabId, {
+        id: copyId,
+        type: clipboardNode.type,
+        position: { x: (clipboardNode.position?.x ?? 200) + 40, y: (clipboardNode.position?.y ?? 200) + 40 },
+        interfaces: [{ name: "eth0" }],
+      });
+      refreshActiveLab(activeLabId);
+    } else if (e.key === "Delete" && activeLabId) {
+      if (selectedLinkId) {
+        pushUndo(topology);
+        await api.deleteLink(activeLabId, selectedLinkId);
+        setSelectedLinkId(null);
+        refreshActiveLab(activeLabId);
+      } else if (selectedNodes.length > 0) {
+        pushUndo(topology);
+        for (const nid of selectedNodes) await api.deleteNode(activeLabId, nid);
+        setSelectedNodes([]);
+        refreshActiveLab(activeLabId);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      void onKeyRef.current(e);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 
   const handleLaunchTemplate = async (name: string) => {
     if (!name) return;
@@ -427,18 +465,60 @@ export function App() {
   const handleAddNodeAt = async (nodeType: string, x: number, y: number) => {
     if (!activeLabId || !topology) return;
     pushUndo(topology);
-    const seq = topology.nodes.length + 1;
+    const existingIds = new Set(topology.nodes.map((n) => n.id));
+    const usedAddrs = new Set(
+      topology.nodes.flatMap((n) => n.interfaces.map((i) => (i.address ?? "").split("/")[0]).filter(Boolean))
+    );
     const prefix = nodeType.split("_")[0].slice(0, 4);
+    let seq = topology.nodes.length + 1;
+    while (existingIds.has(`${prefix}-${seq}`)) seq += 1;
     const id = `${prefix}-${seq}`;
-    const ifaces =
-      nodeType === "router" || nodeType === "firewall"
-        ? [
-            { name: "eth0", address: `10.0.${seq}.1/24` },
-            { name: "eth1", address: `10.0.${seq + 10}.1/24` },
-          ]
-        : [{ name: "eth0", address: `10.0.1.${10 + seq}/24` }];
+
+    const pickFreeIp = (subnetThird: number, startHost: number) => {
+      let host = startHost;
+      while (host < 254 && usedAddrs.has(`10.0.${subnetThird}.${host}`)) host += 1;
+      const ip = `10.0.${subnetThird}.${host}`;
+      usedAddrs.add(ip);
+      return `${ip}/24`;
+    };
+
+    let ifaces: Array<{ name: string; address?: string }> = [];
+    if (nodeType === "switch" || nodeType === "layer3_switch") {
+      ifaces = [{ name: "eth0" }, { name: "eth1" }];
+    } else if (nodeType === "router" || nodeType === "firewall" || nodeType === "vpn_gateway" || nodeType === "load_balancer") {
+      let s1 = seq;
+      while (usedAddrs.has(`10.0.${s1}.1`) && s1 < 240) s1 += 1;
+      ifaces = [
+        { name: "eth0", address: pickFreeIp(s1, 1) },
+        { name: "eth1", address: pickFreeIp(s1 + 10, 1) },
+      ];
+    } else {
+      ifaces = [{ name: "eth0", address: pickFreeIp(1, 10 + seq) }];
+    }
+
+    const defaultServices =
+      nodeType === "web_server"
+        ? [{ name: "http", kind: "http", port: 80, running: true }]
+        : nodeType === "dns_server"
+        ? [{ name: "dns", kind: "dns", port: 53, running: true }]
+        : nodeType === "dhcp_server"
+        ? [{ name: "dhcp", kind: "dhcp", port: 67, running: true }]
+        : nodeType === "database_server"
+        ? [{ name: "database", kind: "database", port: 5432, running: true }]
+        : nodeType === "proxy_server"
+        ? [{ name: "proxy", kind: "http_proxy", port: 8080, running: true }]
+        : nodeType === "vpn_gateway"
+        ? [{ name: "wireguard", kind: "wireguard", port: 51820, running: true }]
+        : [];
+
     try {
-      await api.addNode(activeLabId, { id, type: nodeType, position: { x, y }, interfaces: ifaces });
+      await api.addNode(activeLabId, {
+        id,
+        type: nodeType,
+        position: { x, y },
+        interfaces: ifaces,
+        services: defaultServices,
+      });
       setSelectedNodes([id]);
       setSelectedLinkId(null);
       setStatusMessage(`Added ${nodeType} '${id}'`);
@@ -449,39 +529,56 @@ export function App() {
   };
 
   const handleConnectPair = async (srcId: string, dstId: string) => {
-    if (!activeLabId || !topology || srcId === dstId) return;
+    if (!activeLabId || !topology || srcId === dstId) {
+      setConnectFromNode(null);
+      return;
+    }
     pushUndo(topology);
     const sNode = topology.nodes.find((n) => n.id === srcId);
     const dNode = topology.nodes.find((n) => n.id === dstId);
     if (!sNode || !dNode) return;
     const used = new Set(topology.links.flatMap((l) => [l.source, l.target]));
     const pickFree = (n: NodeSpec) => n.interfaces.find((i) => !used.has(`${n.id}:${i.name}`))?.name;
-    let sIf = pickFree(sNode);
-    let dIf = pickFree(dNode);
-    if (!sIf) {
-      sIf = `eth${sNode.interfaces.length}`;
-      await api.patchNode(activeLabId, sNode.id, {
-        interfaces: [...sNode.interfaces, { name: sIf, mtu: 1500, enabled: true }],
+    const nextEthName = (n: NodeSpec) => {
+      const names = new Set(n.interfaces.map((i) => i.name));
+      let idx = 0;
+      while (names.has(`eth${idx}`)) idx += 1;
+      return `eth${idx}`;
+    };
+    try {
+      let sIf = pickFree(sNode);
+      let dIf = pickFree(dNode);
+      if (!sIf) {
+        sIf = nextEthName(sNode);
+        await api.patchNode(activeLabId, sNode.id, {
+          interfaces: [...sNode.interfaces, { name: sIf, mtu: 1500, enabled: true }],
+        });
+      }
+      if (!dIf) {
+        dIf = nextEthName(dNode);
+        await api.patchNode(activeLabId, dNode.id, {
+          interfaces: [...dNode.interfaces, { name: dIf, mtu: 1500, enabled: true }],
+        });
+      }
+      const usedLinkIds = new Set(topology.links.map((l) => l.id));
+      let lseq = topology.links.length + 1;
+      while (usedLinkIds.has(`link-${String(lseq).padStart(2, "0")}`)) lseq += 1;
+      const lid = `link-${String(lseq).padStart(2, "0")}`;
+      await api.addLink(activeLabId, {
+        id: lid,
+        source: `${srcId}:${sIf}`,
+        target: `${dstId}:${dIf}`,
+        bandwidth: "100mbps",
+        latency: "10ms",
       });
+      setConnectFromNode(null);
+      setTool("select");
+      setStatusMessage(`Wired ${srcId}:${sIf} ⇄ ${dstId}:${dIf} (${lid})`);
+      refreshActiveLab(activeLabId);
+    } catch (e) {
+      setConnectFromNode(null);
+      setErrorMessage(String(e));
     }
-    if (!dIf) {
-      dIf = `eth${dNode.interfaces.length}`;
-      await api.patchNode(activeLabId, dNode.id, {
-        interfaces: [...dNode.interfaces, { name: dIf, mtu: 1500, enabled: true }],
-      });
-    }
-    const lid = `link-${String(topology.links.length + 1).padStart(2, "0")}`;
-    await api.addLink(activeLabId, {
-      id: lid,
-      source: `${srcId}:${sIf}`,
-      target: `${dstId}:${dIf}`,
-      bandwidth: "100mbps",
-      latency: "10ms",
-    });
-    setConnectFromNode(null);
-    setTool("select");
-    setStatusMessage(`Wired ${srcId}:${sIf} ⇄ ${dstId}:${dIf} (${lid})`);
-    refreshActiveLab(activeLabId);
   };
 
   const handleTrace = async (srcOverride?: string) => {
@@ -626,17 +723,27 @@ export function App() {
             <div className="btn-group">
               <button
                 className={labInfo?.state === "running" ? "active" : ""}
-                onClick={() => api.startLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
+                onClick={() => {
+                  const action =
+                    labInfo?.state === "paused" ? api.resumeLab(activeLabId) : api.startLab(activeLabId);
+                  action.then(() => refreshActiveLab(activeLabId)).catch((e) => setErrorMessage(String(e)));
+                }}
               >
                 {tr.run}
               </button>
               <button
                 className={labInfo?.state === "paused" ? "active" : ""}
-                onClick={() => api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId))}
+                onClick={() =>
+                  api.pauseLab(activeLabId).then(() => refreshActiveLab(activeLabId)).catch((e) => setErrorMessage(String(e)))
+                }
               >
                 {tr.pause}
               </button>
-              <button onClick={() => api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId))}>
+              <button
+                onClick={() =>
+                  api.stepLab(activeLabId).then(() => refreshActiveLab(activeLabId)).catch((e) => setErrorMessage(String(e)))
+                }
+              >
                 {tr.step}
               </button>
             </div>
@@ -769,21 +876,26 @@ export function App() {
                       <span>{tr.snapshotCreate}</span>
                       <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>SAVE</span>
                     </button>
-                    <a
+                    <button
                       className="popover-item"
-                      href={api.reportUrl(activeLabId, "markdown")}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={() => setMoreMenuOpen(false)}
+                      onClick={async () => {
+                        setMoreMenuOpen(false);
+                        try {
+                          await api.downloadFile(api.reportUrl(activeLabId, "markdown"), `${activeLabId}-report.md`);
+                          setStatusMessage(`Exported report for '${activeLabId}'`);
+                        } catch (e) {
+                          setErrorMessage(String(e));
+                        }
+                      }}
                     >
                       <span>{tr.exportReport}</span>
                       <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>MD</span>
-                    </a>
+                    </button>
                     <button
                       className="popover-item"
                       onClick={() => {
                         setMoreMenuOpen(false);
-                        api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId));
+                        api.stopLab(activeLabId).then(() => refreshActiveLab(activeLabId)).catch((e) => setErrorMessage(String(e)));
                       }}
                     >
                       <span>{tr.stopSimulation}</span>
@@ -1011,6 +1123,7 @@ export function App() {
         onSetBottomTab={setBottomTab}
         onSetTermNodeId={setTermNodeId}
         onSetPacketFilter={setPacketFilter}
+        onApplyPacketFilter={handleApplyPacketFilter}
         onRefresh={() => activeLabId && refreshActiveLab(activeLabId)}
         onStatus={setStatusMessage}
       />

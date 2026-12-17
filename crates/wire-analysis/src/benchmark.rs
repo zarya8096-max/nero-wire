@@ -129,31 +129,33 @@ pub fn run_benchmark(
     cfg: &BenchmarkConfig,
 ) -> WireResult<BenchmarkReport> {
     let iters = cfg.iterations.clamp(1, 500);
-    let payload = cfg.payload_bytes.clamp(64, 1420);
+    let payload = cfg.payload_bytes.clamp(64, 9000);
 
     // 1. RTT + Packet Loss + Jitter via bidirectional ICMP probes
     let ping = engine.ping(&cfg.source_node, &cfg.target, iters, payload)?;
-    let rtt_stats = compute_stats(&ping.rtts_ms);
+    let mut rtt_stats = compute_stats(&ping.rtts_ms);
     let jitter_samples: Vec<f64> = ping
         .rtts_ms
         .windows(2)
         .map(|w| (w[1] - w[0]).abs())
         .collect();
-    let jitter_stats = compute_stats(&jitter_samples);
+    let mut jitter_stats = compute_stats(&jitter_samples);
 
-    // 2. TCP handshake + throughput probes
+    // 2. TCP bidirectional handshake + directional bottleneck throughput probes
     let mut handshake_samples = Vec::new();
     let mut tcp_delivered = 0usize;
-    let mut bottleneck_bps: u64 = u64::MAX;
+    let mut tcp_bottleneck_bps: u64 = u64::MAX;
     let mut bottleneck_link: Option<String> = None;
+    let tcp_dport = cfg.http_port.or(Some(80));
 
-    for _ in 0..iters {
+    for idx in 0..iters {
+        let fwd_sp = 45000 + (idx as u16 % 10000);
         let tr = engine.send_packet(PacketRequest {
             source_node: cfg.source_node.clone(),
             destination: cfg.target.clone(),
             protocol: "tcp".into(),
-            dst_port: cfg.http_port.or(Some(80)),
-            src_port: None,
+            dst_port: tcp_dport,
+            src_port: Some(fwd_sp),
             payload_bytes: payload,
             ttl: 64,
             http_path: None,
@@ -162,21 +164,57 @@ pub fn run_benchmark(
         for h in &tr.hops {
             if let Some(ref lid) = h.link_id {
                 if let Some(link) = engine.topology.link(lid) {
-                    if link.bandwidth.bps() < bottleneck_bps {
-                        bottleneck_bps = link.bandwidth.bps();
+                    let dir_bps = link.directional_params(&h.node_id).0.bps();
+                    if dir_bps < tcp_bottleneck_bps {
+                        tcp_bottleneck_bps = dir_bps;
                         bottleneck_link = Some(link.id.clone());
                     }
                 }
             }
         }
         if tr.delivered {
-            tcp_delivered += 1;
-            handshake_samples.push((tr.total_latency_us as f64 * 2.0) / 1000.0);
+            let mut hs_us = tr.total_latency_us * 2;
+            let mut reply_ok = true;
+            if let (Some(ref dn), Some(src_ip)) = (&tr.destination_node, tr.source_ip) {
+                if let Ok(rev) = engine.send_packet(PacketRequest {
+                    source_node: dn.clone(),
+                    destination: src_ip.to_string(),
+                    protocol: "tcp".into(),
+                    dst_port: Some(fwd_sp),
+                    src_port: tcp_dport,
+                    payload_bytes: 64,
+                    ttl: 64,
+                    http_path: None,
+                    dns_qname: None,
+                }) {
+                    if rev.delivered {
+                        hs_us = tr.total_latency_us + rev.total_latency_us;
+                        for h in &rev.hops {
+                            if let Some(ref lid) = h.link_id {
+                                if let Some(link) = engine.topology.link(lid) {
+                                    let dir_bps = link.directional_params(&h.node_id).0.bps();
+                                    if dir_bps < tcp_bottleneck_bps {
+                                        tcp_bottleneck_bps = dir_bps;
+                                        bottleneck_link = Some(link.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        reply_ok = false;
+                    }
+                }
+            }
+            if reply_ok {
+                tcp_delivered += 1;
+                handshake_samples.push(hs_us as f64 / 1000.0);
+            }
         }
     }
 
-    // 3. UDP throughput probes
+    // 3. UDP directional throughput probes
     let mut udp_delivered = 0usize;
+    let mut udp_bottleneck_bps: u64 = u64::MAX;
     for _ in 0..iters {
         let tr = engine.send_packet(PacketRequest {
             source_node: cfg.source_node.clone(),
@@ -189,35 +227,70 @@ pub fn run_benchmark(
             http_path: None,
             dns_qname: None,
         })?;
+        for h in &tr.hops {
+            if let Some(ref lid) = h.link_id {
+                if let Some(link) = engine.topology.link(lid) {
+                    let dir_bps = link.directional_params(&h.node_id).0.bps();
+                    if dir_bps < udp_bottleneck_bps {
+                        udp_bottleneck_bps = dir_bps;
+                        if bottleneck_link.is_none() {
+                            bottleneck_link = Some(link.id.clone());
+                        }
+                    }
+                }
+            }
+        }
         if tr.delivered {
             udp_delivered += 1;
         }
     }
 
-    let raw_bottleneck_mbps = if bottleneck_bps < u64::MAX {
-        bottleneck_bps as f64 / 1_000_000.0
+    let hs_stats = compute_stats(&handshake_samples);
+    let mut packet_loss_percent = ping.loss_percent;
+    if ping.received == 0 && !handshake_samples.is_empty() {
+        rtt_stats = hs_stats.clone();
+        let tcp_jit: Vec<f64> = handshake_samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .collect();
+        jitter_stats = compute_stats(&tcp_jit);
+        packet_loss_percent = ((iters - tcp_delivered) as f64 / iters as f64) * 100.0;
+    }
+
+    let tcp_bw_mbps = if tcp_bottleneck_bps < u64::MAX {
+        tcp_bottleneck_bps as f64 / 1_000_000.0
     } else {
         0.0
     };
+    let udp_bw_mbps = if udp_bottleneck_bps < u64::MAX {
+        udp_bottleneck_bps as f64 / 1_000_000.0
+    } else {
+        tcp_bw_mbps
+    };
 
-    // Derive UDP goodput from bottleneck capacity * measured UDP delivery ratio
+    // Derive UDP goodput from directional UDP bottleneck capacity * measured UDP delivery ratio
     let udp_ratio = udp_delivered as f64 / iters as f64;
-    let udp_throughput_mbps = raw_bottleneck_mbps * udp_ratio;
+    let udp_throughput_mbps = udp_bw_mbps * udp_ratio;
 
-    // Derive TCP throughput using Mathis steady-state bound capped by bottleneck bandwidth
+    // Derive TCP throughput using Mathis steady-state bound capped by directional bottleneck bandwidth
     let tcp_loss = 1.0 - (tcp_delivered as f64 / iters as f64);
+    let effective_rtt_ms = if rtt_stats.mean > 0.0 {
+        rtt_stats.mean
+    } else {
+        hs_stats.mean
+    };
     let tcp_throughput_mbps = if tcp_delivered == 0 {
         0.0
     } else if tcp_loss <= 1e-6 {
         // BDP-limited by standard 4 MiB TCP window over measured RTT
-        let rtt_s = (rtt_stats.mean / 1000.0).max(0.0002);
+        let rtt_s = (effective_rtt_ms / 1000.0).max(0.0002);
         let win_mbps = (4.0 * 1024.0 * 1024.0 * 8.0) / rtt_s / 1_000_000.0;
-        raw_bottleneck_mbps.min(win_mbps) * 0.94
+        tcp_bw_mbps.min(win_mbps) * 0.94
     } else {
         let mss_bits = (payload as f64) * 8.0;
-        let rtt_s = (rtt_stats.mean / 1000.0).max(0.0005);
+        let rtt_s = (effective_rtt_ms / 1000.0).max(0.0005);
         let mathis_mbps = (1.22 * mss_bits) / (rtt_s * tcp_loss.sqrt()) / 1_000_000.0;
-        raw_bottleneck_mbps.min(mathis_mbps)
+        tcp_bw_mbps.min(mathis_mbps)
     };
 
     // 4. Optional DNS resolution timing
@@ -298,8 +371,8 @@ pub fn run_benchmark(
         udp_throughput_mbps,
         rtt_ms: rtt_stats,
         jitter_ms: jitter_stats,
-        packet_loss_percent: ping.loss_percent,
-        connection_establishment_ms: compute_stats(&handshake_samples),
+        packet_loss_percent,
+        connection_establishment_ms: hs_stats,
         dns_resolution_ms,
         http_response_ms,
         http_rps,

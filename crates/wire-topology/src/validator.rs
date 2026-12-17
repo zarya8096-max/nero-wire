@@ -6,7 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use wire_core::{validate_safe_identifier, InputLimits, CURRENT_MANIFEST_VERSION};
+use wire_core::{
+    validate_safe_identifier, Bandwidth, InputLimits, MacAddress, CURRENT_MANIFEST_VERSION,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -100,6 +102,8 @@ impl TopologyValidator {
         let mut node_map: HashMap<&str, &crate::model::Node> =
             HashMap::with_capacity(topo.nodes.len());
         let mut seen_ips: HashMap<IpAddr, String> = HashMap::with_capacity(topo.nodes.len() * 2);
+        let mut seen_macs: HashMap<MacAddress, String> =
+            HashMap::with_capacity(topo.nodes.len() * 2);
         let mut node_ifaces: HashMap<&str, HashSet<&str>> =
             HashMap::with_capacity(topo.nodes.len());
 
@@ -210,6 +214,20 @@ impl TopologyValidator {
                         });
                     }
                 }
+                if let Some(mac) = iface.mac {
+                    let label = format!("{}:{}", node.id, iface.name);
+                    if let Some(prev) = seen_macs.insert(mac, label.clone()) {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "DUPLICATE_MAC".into(),
+                            message: format!(
+                                "MAC address {} is assigned to both '{}' and '{}'",
+                                mac, prev, label
+                            ),
+                            target: Some(label),
+                        });
+                    }
+                }
                 for maybe_cidr in [iface.address, iface.ipv6_address].into_iter().flatten() {
                     let ip = maybe_cidr.addr();
                     let label = format!("{}:{}", node.id, iface.name);
@@ -221,7 +239,20 @@ impl TopologyValidator {
                                 "IP address {} is assigned to both '{}' and '{}'",
                                 ip, prev, label
                             ),
-                            target: Some(label),
+                            target: Some(label.clone()),
+                        });
+                    }
+                    if maybe_cidr.is_ipv4()
+                        && maybe_cidr.prefix_len() <= 30
+                        && (ip == maybe_cidr.network() || ip == maybe_cidr.broadcast())
+                    {
+                        warnings.push(ValidationIssue {
+                            severity: IssueSeverity::Warning,
+                            code: "HOST_NETWORK_OR_BROADCAST_IP".into(),
+                            message: format!(
+                                "interface '{label}' uses network or broadcast IP {ip} in {maybe_cidr}"
+                            ),
+                            target: Some(label.clone()),
                         });
                     }
                     if maybe_cidr.is_ipv6() && iface.mtu < 1280 {
@@ -331,6 +362,32 @@ impl TopologyValidator {
                     message: format!("link '{}' bandwidth must be > 0 bps", link.id),
                     target: Some(link.id.clone()),
                 });
+            }
+            if let Some(ref asym) = link.asymmetric {
+                if asym.reverse_bandwidth.bps() == 0 {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "ZERO_BANDWIDTH".into(),
+                        message: format!(
+                            "link '{}' asymmetric reverse_bandwidth must be > 0 bps",
+                            link.id
+                        ),
+                        target: Some(link.id.clone()),
+                    });
+                }
+            }
+            for s in &link.schedule {
+                if s.bandwidth == Some(Bandwidth::ZERO) {
+                    errors.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "ZERO_BANDWIDTH".into(),
+                        message: format!(
+                            "link '{}' schedule entry at {} specifies zero bandwidth",
+                            link.id, s.at
+                        ),
+                        target: Some(link.id.clone()),
+                    });
+                }
             }
             if link.queue_size == 0 {
                 errors.push(ValidationIssue {
@@ -502,7 +559,24 @@ impl TopologyValidator {
                     }
                 }
                 if let Some(gw) = route.gateway {
-                    let on_connected_subnet = node.interfaces.iter().any(|iface| {
+                    if route.destination.is_ipv4() != gw.is_ipv4() {
+                        errors.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            code: "ROUTE_FAMILY_MISMATCH".into(),
+                            message: format!(
+                                "route on '{}' to {} specifies mismatched address-family gateway {}",
+                                node.id, route.destination, gw
+                            ),
+                            target: Some(node.id.clone()),
+                        });
+                    }
+                    let matching_ifaces: Vec<&crate::model::Interface> =
+                        if let Some(ref ifname) = route.interface {
+                            node.interface(ifname).into_iter().collect()
+                        } else {
+                            node.interfaces.iter().collect()
+                        };
+                    let on_connected_subnet = matching_ifaces.iter().any(|iface| {
                         iface.address.map(|c| c.contains(gw)).unwrap_or(false)
                             || iface.ipv6_address.map(|c| c.contains(gw)).unwrap_or(false)
                     });
@@ -511,7 +585,7 @@ impl TopologyValidator {
                             severity: IssueSeverity::Error,
                             code: "UNREACHABLE_GATEWAY".into(),
                             message: format!(
-                                "route on '{}' to {} has gateway {} not in any directly attached interface subnet",
+                                "route on '{}' to {} has gateway {} not in matching interface subnet",
                                 node.id, route.destination, gw
                             ),
                             target: Some(node.id.clone()),
@@ -600,5 +674,50 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.code == "UNREACHABLE_GATEWAY"));
+    }
+
+    #[test]
+    fn detects_duplicate_mac_host_broadcast_family_mismatch_and_zero_bandwidth() {
+        let yaml = r#"
+version: "1"
+project:
+  name: validation-edge-cases
+nodes:
+  - id: pc1
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.0.1.0/24
+        mac: "02:aa:bb:cc:dd:01"
+  - id: pc2
+    type: computer
+    interfaces:
+      - name: eth0
+        address: 10.0.1.255/24
+        mac: "02:aa:bb:cc:dd:01"
+links:
+  - id: l1
+    source: pc1:eth0
+    target: pc2:eth0
+    bandwidth: 0bps
+    latency: 5ms
+routes:
+  - node: pc1
+    destination: 0.0.0.0/0
+    gateway: "fd00:1::1"
+"#;
+        let (topo, _) = crate::model::Topology::from_yaml_str(yaml).unwrap();
+        let report = TopologyValidator::validate(&topo);
+        assert!(!report.valid);
+        assert!(report.errors.iter().any(|e| e.code == "DUPLICATE_MAC"));
+        assert!(report.errors.iter().any(|e| e.code == "ZERO_BANDWIDTH"));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.code == "ROUTE_FAMILY_MISMATCH"));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.code == "HOST_NETWORK_OR_BROADCAST_IP"));
     }
 }

@@ -30,7 +30,7 @@ impl Default for ApiConfig {
             data_dir: PathBuf::from(".nerowire"),
             web_dir: None,
             templates_dir: None,
-            rate_limit_per_min: 600,
+            rate_limit_per_min: 1200,
         }
     }
 }

@@ -201,7 +201,6 @@ fn is_any_cidr(c: Option<CidrAddr>) -> bool {
 fn cidr_covers(outer: Option<CidrAddr>, inner: Option<CidrAddr>) -> bool {
     match (outer, inner) {
         (None, _) => true,
-        (Some(o), _) if o.prefix_len() == 0 => true,
         (Some(_), None) => false,
         (Some(o), Some(i)) => {
             o.is_ipv4() == i.is_ipv4()
@@ -211,8 +210,38 @@ fn cidr_covers(outer: Option<CidrAddr>, inner: Option<CidrAddr>) -> bool {
     }
 }
 
+fn implied_l4_and_port(
+    proto: FirewallProtocol,
+    dst_port: Option<PortSpec>,
+) -> (FirewallProtocol, Option<PortSpec>) {
+    match proto {
+        FirewallProtocol::Http => (
+            FirewallProtocol::Tcp,
+            Some(dst_port.unwrap_or(PortSpec::Single(80))),
+        ),
+        FirewallProtocol::Https => (
+            FirewallProtocol::Tcp,
+            Some(dst_port.unwrap_or(PortSpec::Single(443))),
+        ),
+        FirewallProtocol::Dns => (
+            FirewallProtocol::Dns,
+            Some(dst_port.unwrap_or(PortSpec::Single(53))),
+        ),
+        other => (other, dst_port),
+    }
+}
+
 fn proto_covers(outer: FirewallProtocol, inner: FirewallProtocol) -> bool {
-    outer == FirewallProtocol::Any || outer == inner
+    if outer == FirewallProtocol::Any || outer == inner {
+        return true;
+    }
+    matches!(
+        (outer, inner),
+        (
+            FirewallProtocol::Tcp,
+            FirewallProtocol::Http | FirewallProtocol::Https
+        )
+    )
 }
 
 fn port_covers(outer: Option<PortSpec>, inner: Option<PortSpec>) -> bool {
@@ -224,19 +253,23 @@ fn port_covers(outer: Option<PortSpec>, inner: Option<PortSpec>) -> bool {
 }
 
 fn exact_match_criteria(a: &FirewallRule, b: &FirewallRule) -> bool {
-    a.protocol == b.protocol
+    let (ap, adp) = implied_l4_and_port(a.protocol, a.dst_port);
+    let (bp, bdp) = implied_l4_and_port(b.protocol, b.dst_port);
+    ap == bp
         && a.src_cidr == b.src_cidr
         && a.dst_cidr == b.dst_cidr
         && a.src_port == b.src_port
-        && a.dst_port == b.dst_port
+        && adp == bdp
 }
 
 fn rule_covers(earlier: &FirewallRule, later: &FirewallRule) -> bool {
-    proto_covers(earlier.protocol, later.protocol)
+    let (ep, edp) = implied_l4_and_port(earlier.protocol, earlier.dst_port);
+    let (lp, ldp) = implied_l4_and_port(later.protocol, later.dst_port);
+    proto_covers(ep, lp)
         && cidr_covers(earlier.src_cidr, later.src_cidr)
         && cidr_covers(earlier.dst_cidr, later.dst_cidr)
         && port_covers(earlier.src_port, later.src_port)
-        && port_covers(earlier.dst_port, later.dst_port)
+        && port_covers(edp, ldp)
 }
 
 #[cfg(test)]
@@ -289,5 +322,70 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.kind == PolicyFindingKind::UnreachableShadowedRule));
+    }
+
+    #[test]
+    fn isolates_ipv4_and_ipv6_shadowing_and_detects_tcp_to_http_shadowing() {
+        let mut topo = Topology::default();
+        let mut fw = Node::new("fw", NodeType::Firewall);
+        fw.firewall_rules = vec![
+            FirewallRule {
+                id: "v4-allow".into(),
+                chain: FirewallChain::Forward,
+                action: FirewallAction::Allow,
+                protocol: FirewallProtocol::Tcp,
+                src_cidr: Some("0.0.0.0/0".parse().unwrap()),
+                dst_cidr: None,
+                src_port: None,
+                dst_port: None,
+                stateful: true,
+                priority: 10,
+                description: "".into(),
+                enabled: true,
+            },
+            FirewallRule {
+                id: "v6-deny".into(),
+                chain: FirewallChain::Forward,
+                action: FirewallAction::Deny,
+                protocol: FirewallProtocol::Tcp,
+                src_cidr: Some("fd00:1::/64".parse().unwrap()),
+                dst_cidr: Some("fd00:2::/64".parse().unwrap()),
+                src_port: None,
+                dst_port: None,
+                stateful: true,
+                priority: 20,
+                description: "".into(),
+                enabled: true,
+            },
+            FirewallRule {
+                id: "v4-http-deny".into(),
+                chain: FirewallChain::Forward,
+                action: FirewallAction::Deny,
+                protocol: FirewallProtocol::Http,
+                src_cidr: Some("10.0.1.0/24".parse().unwrap()),
+                dst_cidr: None,
+                src_port: None,
+                dst_port: Some(PortSpec::Single(80)),
+                stateful: true,
+                priority: 30,
+                description: "".into(),
+                enabled: true,
+            },
+        ];
+        topo.nodes.push(fw);
+
+        let report = PolicyAnalyzer::analyze(&topo);
+        // IPv4 0.0.0.0/0 MUST NOT shadow IPv6 fd00:1::/64
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule_ids.iter().any(|id| id == "v6-deny")
+                && f.kind == PolicyFindingKind::UnreachableShadowedRule));
+        // Broad TCP allow rule on 0.0.0.0/0 DOES shadow L7 HTTP rule on IPv4 port 80
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule_ids.iter().any(|id| id == "v4-http-deny")
+                && f.kind == PolicyFindingKind::UnreachableShadowedRule));
     }
 }

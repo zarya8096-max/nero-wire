@@ -19,6 +19,16 @@ impl DeterministicRng {
         }
     }
 
+    pub fn from_seed_and_pos(seed: u64, word_pos: u128) -> Self {
+        let mut inner = ChaCha8Rng::seed_from_u64(seed);
+        inner.set_word_pos(word_pos);
+        Self { seed, inner }
+    }
+
+    pub fn word_pos(&self) -> u128 {
+        self.inner.get_word_pos()
+    }
+
     /// Derives an independent child RNG stream for a specific component (e.g. link id).
     pub fn derive(&self, label: &str) -> Self {
         let mut hasher = Sha256::new();
@@ -83,6 +93,11 @@ mod tests {
         let mut b = DeterministicRng::new(42);
         for _ in 0..100 {
             assert_eq!(a.next_f64(), b.next_f64());
+        }
+        let pos = a.word_pos();
+        let mut restored = DeterministicRng::from_seed_and_pos(42, pos);
+        for _ in 0..25 {
+            assert_eq!(a.next_f64(), restored.next_f64());
         }
         let mut c = DeterministicRng::new(43);
         assert_ne!(DeterministicRng::new(42).next_f64(), c.next_f64());

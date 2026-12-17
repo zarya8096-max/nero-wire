@@ -8,6 +8,16 @@ use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use wire_topology::{Interface, Link, Node, Topology};
 
+/// Detailed L2 switch transit metadata preserving ingress port and VLAN for accurate FDB learning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct L2TransitHop {
+    pub switch_node: String,
+    pub ingress_interface: String,
+    pub egress_interface: String,
+    pub link_id: String,
+    pub vlan_id: u16,
+}
+
 /// Resolved next-hop forwarding decision at a Layer 3 node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RouteDecision {
@@ -22,6 +32,8 @@ pub struct RouteDecision {
     pub metric: u32,
     pub ecmp_candidates: usize,
     pub l2_transit_hops: Vec<(String, String, String)>, // (switch_node, egress_iface, link_id)
+    #[serde(default)]
+    pub l2_hops: Vec<L2TransitHop>,
 }
 
 /// Stateless Layer 3 routing & ARP/NDP broadcast-domain resolver over a [`Topology`].
@@ -165,6 +177,9 @@ fn resolve_on_link_peer(
     matched_prefix: String,
     metric: u32,
 ) -> Option<RouteDecision> {
+    if switch_state.is_port_blocked(&src_node.id, &src_iface.name) {
+        return None;
+    }
     let first_link = RoutingEngine::active_link_for(topo, &src_node.id, &src_iface.name)?;
     let first_peer = first_link.peer_of(&src_node.id, &src_iface.name)?;
     let first_peer_node = topo.node(&first_peer.node)?;
@@ -190,6 +205,7 @@ fn resolve_on_link_peer(
             metric,
             ecmp_candidates: 1,
             l2_transit_hops: Vec::new(),
+            l2_hops: Vec::new(),
         });
     }
 
@@ -206,7 +222,6 @@ fn resolve_on_link_peer(
     visited.insert(src_node.id.clone());
     visited.insert(first_peer.node.clone());
 
-    type L2TransitHop = (String, String, String);
     type BfsEntry = (String, String, u16, Vec<L2TransitHop>);
 
     // Queue items: (switch_node_id, ingress_iface, current_vlan, transit_path)
@@ -250,9 +265,20 @@ fn resolve_on_link_peer(
             if !piface.enabled {
                 continue;
             }
+            if pnode.node_type.is_l2_switch()
+                && switch_state.is_port_blocked(&peer.node, &peer.interface)
+            {
+                continue;
+            }
 
             let mut next_path = path.clone();
-            next_path.push((sw_id.clone(), out_iface.name.clone(), link.id.clone()));
+            next_path.push(L2TransitHop {
+                switch_node: sw_id.clone(),
+                ingress_interface: in_iface.clone(),
+                egress_interface: out_iface.name.clone(),
+                link_id: link.id.clone(),
+                vlan_id: vid,
+            });
 
             if interface_has_ip(piface, target_ip) {
                 // Verify target interface VLAN compatibility if tagged
@@ -261,6 +287,16 @@ fn resolve_on_link_peer(
                         continue;
                     }
                 }
+                let l2_transit_hops = next_path
+                    .iter()
+                    .map(|h| {
+                        (
+                            h.switch_node.clone(),
+                            h.egress_interface.clone(),
+                            h.link_id.clone(),
+                        )
+                    })
+                    .collect();
                 return Some(RouteDecision {
                     egress_interface: src_iface.name.clone(),
                     link_id: first_link.id.clone(),
@@ -272,14 +308,12 @@ fn resolve_on_link_peer(
                     matched_prefix,
                     metric,
                     ecmp_candidates: 1,
-                    l2_transit_hops: next_path,
+                    l2_transit_hops,
+                    l2_hops: next_path,
                 });
             }
 
-            if pnode.node_type.is_l2_switch()
-                && !switch_state.is_port_blocked(&peer.node, &peer.interface)
-                && visited.insert(peer.node.clone())
-            {
+            if pnode.node_type.is_l2_switch() && visited.insert(peer.node.clone()) {
                 if let Some(next_vid) = SwitchState::ingress_vlan(piface, egress_tag) {
                     queue.push_back((
                         peer.node.clone(),
