@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.5.1}"
 DEB_ARCH="${2:-amd64}"
 BIN_DIR="${3:-${ROOT_DIR}/target/release}"
 OUT_DIR="${4:-${ROOT_DIR}/dist}"
@@ -43,7 +43,7 @@ Homepage: https://github.com/zarya8096-max/nero-wire
 Description: Open Source Network Engineering, Simulation & Testing Platform
  Nero Wire provides a deterministic discrete-event network simulator,
  scoped CAP_NET_ADMIN Linux isolation helper (wire-nethelper), Packet Inspector,
- Network Doctor, Chaos Engine, REST/WebSocket API, 40-tool MCP server, and Web UI.
+ Network Doctor, Chaos Engine, REST/WebSocket API, 44-tool MCP server, and Web UI.
 EOF
 
 cat >"${PKG_DIR}/DEBIAN/postinst" <<'EOF'

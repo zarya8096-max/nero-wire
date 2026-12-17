@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.5.1}"
 ARCH="${2:-$(uname -m)}"
 BIN_DIR="${3:-${ROOT_DIR}/target/release}"
 OUT_DIR="${4:-${ROOT_DIR}/dist}"

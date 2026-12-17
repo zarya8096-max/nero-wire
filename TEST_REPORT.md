@@ -1,7 +1,7 @@
 # Nero Wire — Verification & Test Report
 
-Date: 2026-12-12
-Engine Version: `0.5.0`
+Date: 2026-12-17
+Engine Version: `0.5.1`
 Host: `Linux 5.4.289-qgki` (`aarch64` Android, non-root sandbox)
 
 ---

@@ -4,6 +4,24 @@ All notable changes to **Nero Wire** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-17
+
+### Fixed & Improved
+- **Simulation, Switching, Routing, NAT, DHCP & IPv6 Accuracy (`wire-simulator`, `wire-core`)**:
+  - Enforced real MTU limits across links, interfaces, and 802.1Q VLAN headers (fixing `ping -s 1600` clamping), and aligned `ping` per-probe RTTs (`probe_rtts_ms`) so surviving replies never display `time=0.00 ms` ghost RTTs under packet loss.
+  - Upgraded L2 loop protection to Per-VLAN Spanning Tree (PVST) that ignores disabled ports and L3 routed interfaces (fixing false STP blocking on `Layer3Switch` SVIs), and fixed MAC FDB learning to bind `src_mac` to `ingress_interface`.
+  - Implemented full bidirectional NAT `PortForward` (DNAT + un-DNAT) and `Masquerade` (SNAT + un-SNAT) with post-DNAT `destination_port` propagation across `http_request` and `nc`, and separated reverse-DNAT replies from outbound SNAT sessions.
+  - Added multi-backend `LoadBalancer` algorithm dispatch and automatic failover on unhealthy backends; reachability-verified routed/L2 `dhcp renew` with real `Protocol::Dhcp` frames and lease/route assignment; IPv6 bracketed `curl http://[fd00:2::10]/`, `dig AAAA`, `ip route add default via <ipv6>` (`::/0`), `nc -zv` database/DHCP support; full-duplex directional FIFO queues with `burst_capacity_bytes`; and RNG `word_pos` checkpointing for exact Snapshot replay.
+- **Topology, Policy & Packet Engine (`wire-topology`, `wire-packet`)**:
+  - Added `DUPLICATE_MAC`, `HOST_NETWORK_OR_BROADCAST_IP`, `ZERO_BANDWIDTH`, and `ROUTE_FAMILY_MISMATCH` validation; isolated IPv4/IPv6 CIDR coverage and L7 `Tcp`→`Http`/`Https` shadowing in `PolicyAnalyzer`.
+  - Unified TCP/HTTP/TLS `flow_id` on matching 5-tuples, expanded Filter DSL with CIDR matching, `udp.srcport`/`dstport`, `dns.rcode`, `http.status`, `direction`, and `flow_id`, and added nanosecond PCAP magics, PCAPNG endianness handling, and `max_capture_packets` enforcement.
+- **Diagnostics, Benchmarking, Chaos, VPN, Storage, REST API & MCP (`wire-analysis`, `wire-runtime`, `wire-storage`, `wire-api`, `wire-mcp`)**:
+  - Matched ephemeral ports in stateful firewall reverse-path Network Doctor probes and added static RIB `RoutingLoop` and multi-subnet `MissingGateway` detection in `audit_lab`.
+  - Added asymmetric directional throughput and TCP fallback RTT/loss in Benchmarks when ICMP is blocked; auto-inferred protocol/port probing and clean service restoration for `StopService` Chaos scenarios; 2-leg `client -> gateway -> target` VPN evaluation with snapshot isolation in `compare_vpn_configs`.
+  - Fixed global `topology.routes` deletion on `DELETE /api/v1/labs/{id}/nodes/{nid}/routes/{idx}`, enforced lab-scoped snapshot restore (`restore_for_lab`), and kept PVST recomputed after API/MCP topology mutations.
+- **Web Workbench Usability & Stability (`apps/web`)**:
+  - Eliminated WebSocket reconnect storms on filter/node selection via `useRef`, switched report and PCAP/PCAPNG/CSV downloads to authenticated `fetch` + Blob downloads, made filter chips apply immediately, fixed RTL spacing (`marginInlineStart`/`marginInlineEnd`/`borderInlineStart`), added `resumeLab`, effective global+node route deletion, clickable service toggles, IPv6 inspector input, and dynamic Minimap `viewBox`.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
